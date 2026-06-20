@@ -1,0 +1,403 @@
+'use client'
+
+import { useEffect, useRef, useState, useCallback } from 'react'
+import { GameEngine, HudState } from '@/lib/game/engine'
+import { WeaponId, KillFeedEntry, GameStats } from '@/lib/game/types'
+import * as THREE from 'three'
+import HUD from './HUD'
+
+type Screen = 'menu' | 'playing' | 'gameover' | 'victory'
+
+export default function Game() {
+  const canvasRef = useRef<HTMLCanvasElement>(null)
+  const engineRef = useRef<GameEngine | null>(null)
+  const [screen, setScreen] = useState<Screen>('menu')
+  const [hud, setHud] = useState<HudState | null>(null)
+  const [killFeed, setKillFeed] = useState<KillFeedEntry[]>([])
+  const [reloading, setReloading] = useState(false)
+  const [reloadProgress, setReloadProgress] = useState(0)
+  const [inZone, setInZone] = useState(true)
+  const [zoneRadius, setZoneRadius] = useState(110)
+  const [nextShrinkIn, setNextShrinkIn] = useState(0)
+  const [zonePhase, setZonePhase] = useState(0)
+  const [damageDirections, setDamageDirections] = useState<{ id: number; angle: number }[]>([])
+  const [hitMarker, setHitMarker] = useState<{ id: number; headshot: boolean } | null>(null)
+  const [pickups, setPickups] = useState<{ id: number; label: string }[]>([])
+  const [sensitivity, setSensitivity] = useState(0.0022)
+  const [finalStats, setFinalStats] = useState<GameStats | null>(null)
+  const [pointerLocked, setPointerLocked] = useState(false)
+  const [paused, setPaused] = useState(false)
+
+  const pickupIdRef = useRef(0)
+  const damageIdRef = useRef(0)
+  const hitMarkerIdRef = useRef(0)
+
+  // Init engine when canvas is ready and user starts game
+  const startGame = useCallback(() => {
+    if (!canvasRef.current) return
+    // Clean up existing engine
+    if (engineRef.current) {
+      engineRef.current.dispose()
+      engineRef.current = null
+    }
+    // Reset state
+    setHud(null)
+    setKillFeed([])
+    setReloading(false)
+    setReloadProgress(0)
+    setInZone(true)
+    setZoneRadius(110)
+    setNextShrinkIn(0)
+    setZonePhase(0)
+    setDamageDirections([])
+    setHitMarker(null)
+    setPickups([])
+    setFinalStats(null)
+    setPaused(false)
+
+    const engine = new GameEngine(canvasRef.current, {
+      onHudUpdate: (h) => {
+        setHud(h)
+        setInZone(h.inZone)
+        setZoneRadius(h.zoneRadius)
+      },
+      onKillFeed: (entry) => {
+        setKillFeed((prev) => [...prev.slice(-9), entry])
+      },
+      onPickup: (label) => {
+        const id = pickupIdRef.current++
+        setPickups((prev) => [...prev, { id, label }])
+        setTimeout(() => {
+          setPickups((prev) => prev.filter((p) => p.id !== id))
+        }, 1500)
+      },
+      onHitMarker: (headshot) => {
+        const id = hitMarkerIdRef.current++
+        setHitMarker({ id, headshot })
+        setTimeout(() => {
+          setHitMarker((prev) => (prev && prev.id === id ? null : prev))
+        }, 400)
+      },
+      onDamageTaken: (direction) => {
+        const id = damageIdRef.current++
+        // Direction points from player to attacker; we want angle on screen
+        // Compute angle relative to camera yaw (passed via the vector)
+        const angle = Math.atan2(direction.x, direction.z) + Math.PI
+        setDamageDirections((prev) => [...prev, { id, angle }])
+        setTimeout(() => {
+          setDamageDirections((prev) => prev.filter((d) => d.id !== id))
+        }, 1200)
+      },
+      onGameOver: (stats) => {
+        setFinalStats(stats)
+        setScreen('gameover')
+      },
+      onVictory: (stats) => {
+        setFinalStats(stats)
+        setScreen('victory')
+      },
+      onWeaponSwitch: () => {},
+      onZoneUpdate: (radius, nextShrink, phase) => {
+        setZoneRadius(radius)
+        setNextShrinkIn(nextShrink)
+        setZonePhase(phase)
+      },
+      onReloadStateChange: (r, p) => {
+        setReloading(r)
+        setReloadProgress(p)
+      },
+    })
+    engine.setSensitivity(sensitivity)
+    engine.start()
+    engineRef.current = engine
+    setScreen('playing')
+
+    // Request pointer lock on next click
+    setTimeout(() => {
+      canvasRef.current?.requestPointerLock()
+    }, 100)
+  }, [sensitivity])
+
+  // Track pointer lock state
+  useEffect(() => {
+    const handler = () => {
+      const locked = document.pointerLockElement === canvasRef.current
+      setPointerLocked(locked)
+      if (!locked && screen === 'playing') {
+        setPaused(true)
+      } else if (locked && screen === 'playing') {
+        setPaused(false)
+      }
+    }
+    document.addEventListener('pointerlockchange', handler)
+    return () => document.removeEventListener('pointerlockchange', handler)
+  }, [screen])
+
+  // Cleanup on unmount
+  useEffect(() => {
+    return () => {
+      engineRef.current?.dispose()
+    }
+  }, [])
+
+  const handleSensitivityChange = (v: number) => {
+    setSensitivity(v)
+    engineRef.current?.setSensitivity(v)
+  }
+
+  const handleResume = () => {
+    canvasRef.current?.requestPointerLock()
+  }
+
+  return (
+    <div className="fixed inset-0 bg-black overflow-hidden">
+      <canvas ref={canvasRef} className="block w-full h-full" />
+
+      {screen === 'playing' && hud && (
+        <HUD
+          hud={hud}
+          killFeed={killFeed}
+          reloading={reloading}
+          reloadProgress={reloadProgress}
+          inZone={inZone}
+          zoneRadius={zoneRadius}
+          nextShrinkIn={nextShrinkIn}
+          zonePhase={zonePhase}
+          damageDirections={damageDirections}
+          hitMarker={hitMarker}
+          pickups={pickups}
+          sensitivity={sensitivity}
+          onSensitivityChange={handleSensitivityChange}
+          onRestart={() => startGame()}
+        />
+      )}
+
+      {/* MENU SCREEN */}
+      {screen === 'menu' && (
+        <div className="absolute inset-0 z-20 flex items-center justify-center">
+          <div
+            className="absolute inset-0"
+            style={{
+              background:
+                'linear-gradient(135deg, #1a1f2e 0%, #0d1117 50%, #1a1410 100%)',
+            }}
+          />
+          <div
+            className="absolute inset-0 opacity-30"
+            style={{
+              backgroundImage: `url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='80' height='80'%3E%3Cpath d='M0 40 L40 0 L80 40 L40 80 Z' stroke='%23ffcc33' stroke-width='0.5' fill='none'/%3E%3C/svg%3E")`,
+            }}
+          />
+          <div className="relative z-10 max-w-2xl mx-auto px-8 text-center">
+            <div className="mb-2">
+              <span className="text-yellow-400 text-xs font-mono tracking-[0.4em]">Z.AI BATTLE ROYALE</span>
+            </div>
+            <h1 className="text-7xl font-black mb-2 tracking-tight">
+              <span className="text-yellow-400">PUBG</span>
+              <span className="text-white"> CLONE</span>
+            </h1>
+            <div className="text-orange-400 text-xl font-bold mb-8 tracking-wider">
+              ⚡ FIRST PERSON SURVIVAL ⚡
+            </div>
+
+            <div className="bg-black/50 backdrop-blur-sm border border-yellow-500/30 rounded-lg p-6 mb-6 text-left">
+              <h2 className="text-yellow-400 font-bold text-lg mb-3 font-mono">▶ CONTROLS</h2>
+              <div className="grid grid-cols-2 gap-x-6 gap-y-2 text-sm text-stone-200 font-mono">
+                <div><span className="text-cyan-400">WASD</span> — Move</div>
+                <div><span className="text-cyan-400">MOUSE</span> — Look</div>
+                <div><span className="text-cyan-400">LEFT CLICK</span> — Shoot</div>
+                <div><span className="text-cyan-400">RIGHT CLICK</span> — ADS Aim</div>
+                <div><span className="text-cyan-400">SPACE</span> — Jump</div>
+                <div><span className="text-cyan-400">SHIFT</span> — Sprint</div>
+                <div><span className="text-cyan-400">CTRL</span> — Crouch</div>
+                <div><span className="text-cyan-400">R</span> — Reload</div>
+                <div><span className="text-cyan-400">1-5</span> — Switch Weapons</div>
+                <div><span className="text-cyan-400">ESC</span> — Pause</div>
+              </div>
+            </div>
+
+            <div className="bg-black/50 backdrop-blur-sm border border-red-500/30 rounded-lg p-4 mb-8 text-left">
+              <h2 className="text-red-400 font-bold text-sm mb-2 font-mono">▶ OBJECTIVE</h2>
+              <p className="text-stone-300 text-sm font-mono leading-relaxed">
+                Drop into Erangel with 25 enemies. Loot weapons, armor, and medkits.
+                Survive the shrinking blue zone. Last player standing wins
+                <span className="text-yellow-400 font-bold"> "WINNER WINNER CHICKEN DINNER!"</span>
+              </p>
+            </div>
+
+            <button
+              onClick={startGame}
+              className="px-12 py-4 bg-gradient-to-r from-yellow-500 to-orange-500 text-black font-black text-2xl tracking-wider rounded-lg hover:scale-105 transition-transform shadow-lg shadow-yellow-500/30 border-2 border-yellow-300"
+            >
+              ▶ DEPLOY
+            </button>
+            <p className="text-stone-500 text-xs mt-4 font-mono">
+              Click to lock mouse. Press ESC to pause.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* PAUSE SCREEN */}
+      {screen === 'playing' && paused && !finalStats && (
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/80 backdrop-blur-sm">
+          <div className="text-center">
+            <h2 className="text-5xl font-black text-white mb-2">PAUSED</h2>
+            <p className="text-stone-400 mb-8 font-mono">Click resume to lock mouse and continue</p>
+            <div className="flex flex-col gap-3 items-center">
+              <button
+                onClick={handleResume}
+                className="px-8 py-3 bg-yellow-500 text-black font-bold text-lg rounded-lg hover:scale-105 transition-transform"
+              >
+                ▶ RESUME
+              </button>
+              <button
+                onClick={startGame}
+                className="px-8 py-2 bg-stone-700 text-white font-bold rounded-lg hover:bg-stone-600 transition-colors"
+              >
+                ↻ RESTART
+              </button>
+              <button
+                onClick={() => setScreen('menu')}
+                className="px-8 py-2 bg-stone-800 text-stone-300 font-bold rounded-lg hover:bg-stone-700 transition-colors"
+              >
+                ⌂ MAIN MENU
+              </button>
+            </div>
+            <div className="mt-8 max-w-md mx-auto">
+              <label className="text-stone-400 text-sm font-mono block mb-2">MOUSE SENSITIVITY</label>
+              <input
+                type="range"
+                min={0.0008}
+                max={0.005}
+                step={0.0002}
+                value={sensitivity}
+                onChange={(e) => handleSensitivityChange(parseFloat(e.target.value))}
+                className="w-full accent-yellow-400"
+              />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* GAME OVER SCREEN */}
+      {screen === 'gameover' && finalStats && (
+        <div className="absolute inset-0 z-20 flex items-center justify-center bg-black/90">
+          <div className="text-center max-w-md px-6">
+            <h2 className="text-6xl font-black text-red-500 mb-2 tracking-wider">ELIMINATED</h2>
+            <p className="text-stone-400 mb-8 font-mono">You were knocked out.</p>
+
+            <div className="bg-stone-900/80 border border-red-500/30 rounded-lg p-6 mb-6 grid grid-cols-2 gap-4 text-left font-mono">
+              <div>
+                <div className="text-stone-500 text-xs">RANK</div>
+                <div className="text-3xl font-bold text-yellow-400">#{finalStats.rank}</div>
+              </div>
+              <div>
+                <div className="text-stone-500 text-xs">KILLS</div>
+                <div className="text-3xl font-bold text-white">{finalStats.kills}</div>
+              </div>
+              <div>
+                <div className="text-stone-500 text-xs">SURVIVED</div>
+                <div className="text-2xl font-bold text-cyan-400">
+                  {Math.floor(finalStats.survivalTime / 60)}:
+                  {String(Math.floor(finalStats.survivalTime % 60)).padStart(2, '0')}
+                </div>
+              </div>
+              <div>
+                <div className="text-stone-500 text-xs">RESULT</div>
+                <div className="text-2xl font-bold text-red-400">DEFEAT</div>
+              </div>
+            </div>
+
+            <div className="flex gap-3 justify-center">
+              <button
+                onClick={startGame}
+                className="px-8 py-3 bg-yellow-500 text-black font-bold text-lg rounded-lg hover:scale-105 transition-transform"
+              >
+                ↻ REDEPLOY
+              </button>
+              <button
+                onClick={() => setScreen('menu')}
+                className="px-8 py-3 bg-stone-700 text-white font-bold rounded-lg hover:bg-stone-600 transition-colors"
+              >
+                ⌂ MENU
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* VICTORY SCREEN */}
+      {screen === 'victory' && finalStats && (
+        <div className="absolute inset-0 z-20 flex items-center justify-center">
+          <div
+            className="absolute inset-0"
+            style={{
+              background: 'radial-gradient(ellipse at center, #2a1f08 0%, #0a0805 70%)',
+            }}
+          />
+          {/* Confetti dots */}
+          <div className="absolute inset-0 overflow-hidden">
+            {Array.from({ length: 30 }).map((_, i) => (
+              <div
+                key={i}
+                className="absolute w-2 h-3"
+                style={{
+                  left: `${(i * 37) % 100}%`,
+                  top: `-20px`,
+                  background: ['#ffcc33', '#ff8833', '#22dd44', '#ff3344'][i % 4],
+                  animation: `confetti ${3 + (i % 3)}s linear ${(i % 5) * 0.3}s infinite`,
+                }}
+              />
+            ))}
+          </div>
+          <div className="relative z-10 text-center max-w-md px-6">
+            <div className="text-7xl mb-4">🏆</div>
+            <h2 className="text-3xl font-black text-yellow-400 mb-2 tracking-wide">
+              WINNER WINNER
+            </h2>
+            <h2 className="text-5xl font-black text-orange-400 mb-6 tracking-wide">
+              CHICKEN DINNER!
+            </h2>
+
+            <div className="bg-stone-900/80 border border-yellow-500/40 rounded-lg p-6 mb-6 grid grid-cols-2 gap-4 text-left font-mono">
+              <div>
+                <div className="text-stone-500 text-xs">RANK</div>
+                <div className="text-3xl font-bold text-yellow-400">#1</div>
+              </div>
+              <div>
+                <div className="text-stone-500 text-xs">KILLS</div>
+                <div className="text-3xl font-bold text-white">{finalStats.kills}</div>
+              </div>
+              <div>
+                <div className="text-stone-500 text-xs">SURVIVED</div>
+                <div className="text-2xl font-bold text-cyan-400">
+                  {Math.floor(finalStats.survivalTime / 60)}:
+                  {String(Math.floor(finalStats.survivalTime % 60)).padStart(2, '0')}
+                </div>
+              </div>
+              <div>
+                <div className="text-stone-500 text-xs">RESULT</div>
+                <div className="text-2xl font-bold text-green-400">VICTORY</div>
+              </div>
+            </div>
+
+            <button
+              onClick={startGame}
+              className="px-12 py-3 bg-gradient-to-r from-yellow-500 to-orange-500 text-black font-black text-xl rounded-lg hover:scale-105 transition-transform"
+            >
+              ↻ PLAY AGAIN
+            </button>
+          </div>
+
+          <style jsx>{`
+            @keyframes confetti {
+              0% { transform: translateY(0) rotate(0deg); opacity: 1; }
+              100% { transform: translateY(110vh) rotate(720deg); opacity: 0.7; }
+            }
+          `}</style>
+        </div>
+      )}
+    </div>
+  )
+}
