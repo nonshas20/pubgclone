@@ -30,10 +30,13 @@ export default function Game() {
   const [paused, setPaused] = useState(false)
   const [phaseInfo, setPhaseInfo] = useState<PhaseInfo | null>(null)
   const [gamePhase, setGamePhase] = useState<'plane' | 'parachute' | 'ground'>('plane')
+  const [killBanner, setKillBanner] = useState<{ id: number; weapon: WeaponId; victimName: string; headshot: boolean } | null>(null)
+  const [grenadeCount, setGrenadeCount] = useState(3)
 
   const pickupIdRef = useRef(0)
   const damageIdRef = useRef(0)
   const hitMarkerIdRef = useRef(0)
+  const killBannerIdRef = useRef(0)
 
   // Init engine when canvas is ready and user starts game
   const startGame = useCallback(() => {
@@ -59,6 +62,8 @@ export default function Game() {
     setPaused(false)
     setPhaseInfo(null)
     setGamePhase('plane')
+    setKillBanner(null)
+    setGrenadeCount(3)
 
     const engine = new GameEngine(canvasRef.current, {
       onHudUpdate: (h) => {
@@ -114,6 +119,17 @@ export default function Game() {
       onPhaseChange: (phase, info) => {
         setGamePhase(phase)
         setPhaseInfo(info)
+      },
+      onKill: (weapon, victimName, headshot) => {
+        const id = killBannerIdRef.current++
+        setKillBanner({ id, weapon, victimName, headshot })
+        // Auto-clear after 2.5s
+        setTimeout(() => {
+          setKillBanner((prev) => (prev && prev.id === id ? null : prev))
+        }, 2500)
+      },
+      onGrenadeCountChange: (count) => {
+        setGrenadeCount(count)
       },
     }, difficulty)
     engine.setSensitivity(sensitivity)
@@ -181,6 +197,119 @@ export default function Game() {
           onSensitivityChange={handleSensitivityChange}
           onRestart={() => startGame()}
         />
+      )}
+
+      {/* === VALORANT-STYLE KILL BANNER === */}
+      {screen === 'playing' && killBanner && (
+        <div
+          key={killBanner.id}
+          className="pointer-events-none absolute left-1/2 top-1/3 -translate-x-1/2 z-30"
+          style={{ animation: 'killBannerIn 0.4s cubic-bezier(0.16, 1, 0.3, 1)' }}
+        >
+          <div className="flex flex-col items-center gap-2">
+            {/* Skull + diamond logo (Valorant-style) */}
+            <div className="relative" style={{ animation: 'killLogoPulse 0.6s ease-out' }}>
+              <svg width="80" height="80" viewBox="0 0 80 80">
+                {/* Outer hexagon (gold) */}
+                <polygon
+                  points="40,4 72,22 72,58 40,76 8,58 8,22"
+                  fill="none"
+                  stroke="#ffcc33"
+                  strokeWidth="3"
+                  style={{ filter: 'drop-shadow(0 0 8px rgba(255,204,51,0.7))' }}
+                />
+                {/* Inner hexagon (darker) */}
+                <polygon
+                  points="40,12 64,26 64,54 40,68 16,54 16,26"
+                  fill="rgba(20,20,20,0.85)"
+                  stroke="rgba(255,204,51,0.4)"
+                  strokeWidth="1"
+                />
+                {/* Skull icon (stylized) */}
+                <ellipse cx="40" cy="36" rx="14" ry="13" fill="#f4e9d4" />
+                <rect x="32" y="46" width="16" height="8" rx="2" fill="#f4e9d4" />
+                {/* Eyes */}
+                <circle cx="34" cy="36" r="3" fill="#1a1a1a" />
+                <circle cx="46" cy="36" r="3" fill="#1a1a1a" />
+                {/* Nose */}
+                <polygon points="40,40 38,44 42,44" fill="#1a1a1a" />
+                {/* Teeth gaps */}
+                <rect x="34" y="48" width="2" height="6" fill="#1a1a1a" />
+                <rect x="39" y="48" width="2" height="6" fill="#1a1a1a" />
+                <rect x="44" y="48" width="2" height="6" fill="#1a1a1a" />
+              </svg>
+              {killBanner.headshot && (
+                <div
+                  className="absolute -top-2 -right-2 px-1.5 py-0.5 rounded bg-red-600 text-white text-[10px] font-bold font-mono rotate-12"
+                  style={{ animation: 'headshotPop 0.3s ease-out' }}
+                >
+                  HEADSHOT
+                </div>
+              )}
+            </div>
+
+            {/* "ELIMINATED" text */}
+            <div
+              className="text-3xl font-black tracking-wider font-mono"
+              style={{
+                color: '#ffcc33',
+                textShadow: '0 0 12px rgba(255,204,51,0.6), 0 2px 4px rgba(0,0,0,0.8)',
+                animation: 'killTextSlide 0.4s ease-out 0.1s both',
+              }}
+            >
+              ELIMINATED
+            </div>
+
+            {/* Victim name */}
+            <div
+              className="text-base font-bold font-mono text-red-400"
+              style={{
+                textShadow: '0 0 8px rgba(255,80,80,0.6), 0 1px 2px rgba(0,0,0,0.8)',
+                animation: 'killTextSlide 0.4s ease-out 0.15s both',
+              }}
+            >
+              {killBanner.victimName}
+            </div>
+          </div>
+
+          <style jsx>{`
+            @keyframes killBannerIn {
+              0% { opacity: 0; transform: translate(-50%, -20px) scale(0.85); }
+              100% { opacity: 1; transform: translate(-50%, 0) scale(1); }
+            }
+            @keyframes killLogoPulse {
+              0% { transform: scale(0.5) rotate(-15deg); opacity: 0; }
+              60% { transform: scale(1.15) rotate(5deg); opacity: 1; }
+              100% { transform: scale(1) rotate(0deg); opacity: 1; }
+            }
+            @keyframes killTextSlide {
+              0% { opacity: 0; transform: translateY(10px); }
+              100% { opacity: 1; transform: translateY(0); }
+            }
+            @keyframes headshotPop {
+              0% { transform: scale(0) rotate(0deg); opacity: 0; }
+              60% { transform: scale(1.3) rotate(15deg); opacity: 1; }
+              100% { transform: scale(1) rotate(12deg); opacity: 1; }
+            }
+          `}</style>
+        </div>
+      )}
+
+      {/* === GRENADE COUNTER (bottom-center, above weapon slots) === */}
+      {screen === 'playing' && hud && gamePhase === 'ground' && (
+        <div className="pointer-events-none absolute bottom-4 left-1/2 -translate-x-1/2 z-10 flex flex-col items-center gap-1">
+          <div
+            className={`px-3 py-1.5 rounded-md backdrop-blur-sm border font-mono flex items-center gap-2 ${
+              grenadeCount > 0
+                ? 'bg-black/65 border-white/15 text-green-400'
+                : 'bg-black/65 border-red-500/30 text-stone-500'
+            }`}
+          >
+            <span className="text-xs">💣</span>
+            <span className="text-sm font-bold">FRAG × {grenadeCount}</span>
+            <span className="text-[10px] text-stone-400 ml-1">[G]</span>
+          </div>
+        </div>
       )}
 
       {/* PHASE OVERLAY (plane / parachute) */}
@@ -287,6 +416,7 @@ export default function Game() {
                 <div><span className="text-cyan-400">CTRL</span> — Crouch</div>
                 <div><span className="text-cyan-400">R</span> — Reload</div>
                 <div><span className="text-cyan-400">F</span> — Inspect Weapon</div>
+                <div><span className="text-cyan-400">G</span> — Throw Grenade</div>
                 <div><span className="text-cyan-400">1-6</span> — Switch Weapons (1=Knife)</div>
                 <div><span className="text-cyan-400">ESC</span> — Pause</div>
               </div>

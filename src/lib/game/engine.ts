@@ -26,6 +26,30 @@ export interface GameCallbacks {
   onZoneUpdate: (radius: number, nextShrinkIn: number, phase: number) => void
   onReloadStateChange: (reloading: boolean, progress: number) => void
   onPhaseChange: (phase: 'plane' | 'parachute' | 'ground', info: PhaseInfo) => void
+  onKill: (weapon: WeaponId, victimName: string, headshot: boolean) => void
+  onGrenadeCountChange: (count: number) => void
+}
+
+// Grenade state: tracks a thrown grenade's physics + explosion lifecycle
+interface GrenadeState {
+  mesh: THREE.Group
+  position: THREE.Vector3
+  velocity: THREE.Vector3
+  angularVelocity: THREE.Vector3
+  fuseTime: number // seconds remaining until detonation
+  exploded: boolean
+}
+
+// Explosion effect (separate from grenade after detonation)
+interface ExplosionEffect {
+  group: THREE.Group
+  bornAt: number
+  duration: number
+  light: THREE.PointLight
+  shockwave: THREE.Mesh
+  fireball: THREE.Mesh
+  smokeParts: { mesh: THREE.Mesh; vel: THREE.Vector3 }[]
+  debrisParts: { mesh: THREE.Mesh; vel: THREE.Vector3; angVel: THREE.Vector3 }[]
 }
 
 export interface PhaseInfo {
@@ -69,6 +93,7 @@ interface InputState {
   ads: boolean
   reload: boolean
   inspect: boolean // F key pressed
+  throwGrenade: boolean // G key pressed
   switchWeapon: number // -1 = none, 0-4 = weapon slot
 }
 
@@ -132,6 +157,7 @@ export class GameEngine {
     ads: false,
     reload: false,
     inspect: false,
+    throwGrenade: false,
     switchWeapon: -1,
   }
 
@@ -144,6 +170,14 @@ export class GameEngine {
   private reloadAnimStart = 0
   private reloadAnimActive = false
   private reloadAnimDuration = 0
+
+  // Grenade system
+  private grenadeCount = 3 // start with 3 grenades by default
+  private grenades: GrenadeState[] = [] // active thrown grenades
+  private grenadeThrowAnimActive = false
+  private grenadeThrowAnimStart = 0
+  private grenadeThrowAnimDuration = 0.6
+  private explosions: ExplosionEffect[] = []
 
   private pointerLocked = false
 
@@ -708,47 +742,252 @@ export class GameEngine {
   }
 
   private buildGunViewmodel(group: THREE.Group, id: WeaponId, def: typeof WEAPONS[WeaponId]) {
-    // Main body
-    const bodyGeo = new THREE.BoxGeometry(0.12, 0.16, 0.6)
+    // === Materials ===
+    // Polymer receiver (main body color)
     const bodyMat = new THREE.MeshStandardMaterial({
       color: def.color,
-      roughness: 0.4,
-      metalness: 0.7,
+      roughness: 0.55,
+      metalness: 0.35,
     })
+    // Dark metal for barrel, controls, and small parts
+    const metalMat = new THREE.MeshStandardMaterial({
+      color: 0x1a1a1a,
+      roughness: 0.3,
+      metalness: 0.92,
+    })
+    // Rubberized grip/stock (matte black, non-reflective)
+    const rubberMat = new THREE.MeshStandardMaterial({
+      color: 0x0a0a0a,
+      roughness: 0.9,
+      metalness: 0.05,
+    })
+    // Brass/copper accents (ejection port edge, trigger)
+    const accentMat = new THREE.MeshStandardMaterial({
+      color: 0x8a6020,
+      roughness: 0.35,
+      metalness: 0.85,
+    })
+
+    // Weapon-specific dimensions
+    const isLong = id === 'sniper' || id === 'ar' || id === 'shotgun'
+    const bodyLen = isLong ? 0.55 : 0.32
+    const barrelLen = id === 'sniper' ? 0.85 : id === 'ar' ? 0.55 : id === 'shotgun' ? 0.45 : id === 'smg' ? 0.28 : 0.18
+
+    // === Receiver (main body) — slightly tapered box ===
+    const bodyGeo = new THREE.BoxGeometry(0.10, 0.14, bodyLen)
     const body = new THREE.Mesh(bodyGeo, bodyMat)
+    body.castShadow = true
     group.add(body)
 
-    // Barrel
-    const barrelLen = id === 'sniper' ? 0.9 : id === 'ar' ? 0.6 : 0.35
-    const barrelGeo = new THREE.CylinderGeometry(0.025, 0.025, barrelLen, 8)
-    const barrelMat = new THREE.MeshStandardMaterial({ color: 0x1a1a1a, roughness: 0.3, metalness: 0.9 })
-    const barrel = new THREE.Mesh(barrelGeo, barrelMat)
+    // === Upper rail (picatinny-style) — thin dark strip on top ===
+    const railGeo = new THREE.BoxGeometry(0.04, 0.015, bodyLen * 0.85)
+    const rail = new THREE.Mesh(railGeo, metalMat)
+    rail.position.set(0, 0.078, -0.02)
+    group.add(rail)
+    // Rail segments (small cross-bars for picatinny look)
+    for (let i = 0; i < 6; i++) {
+      const seg = new THREE.Mesh(new THREE.BoxGeometry(0.045, 0.018, 0.012), metalMat)
+      seg.position.set(0, 0.078, -0.18 + i * 0.06)
+      group.add(seg)
+    }
+
+    // === Rear sight (fixed) ===
+    const rearSight = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.025, 0.02), metalMat)
+    rearSight.position.set(0, 0.095, 0.12)
+    group.add(rearSight)
+    // Rear sight notch (tiny gap represented by a thin dark box on top)
+    const rearNotch = new THREE.Mesh(new THREE.BoxGeometry(0.008, 0.012, 0.022), rubberMat)
+    rearNotch.position.set(0, 0.105, 0.12)
+    group.add(rearNotch)
+
+    // === Front sight (post) ===
+    const frontSight = new THREE.Mesh(new THREE.BoxGeometry(0.018, 0.04, 0.018), metalMat)
+    frontSight.position.set(0, 0.095, -0.3 - barrelLen * 0.7)
+    group.add(frontSight)
+    // Front sight hood (for AR/sniper style)
+    if (id === 'ar' || id === 'sniper') {
+      const hood = new THREE.Mesh(new THREE.BoxGeometry(0.04, 0.05, 0.025), metalMat)
+      hood.position.set(0, 0.10, -0.3 - barrelLen * 0.7)
+      group.add(hood)
+    }
+
+    // === Barrel ===
+    const barrelGeo = new THREE.CylinderGeometry(0.022, 0.022, barrelLen, 12)
+    const barrel = new THREE.Mesh(barrelGeo, metalMat)
     barrel.rotation.x = Math.PI / 2
-    barrel.position.set(0, 0.02, -0.3 - barrelLen / 2)
+    barrel.position.set(0, 0.02, -bodyLen / 2 - barrelLen / 2)
     group.add(barrel)
 
-    // Grip
-    const gripGeo = new THREE.BoxGeometry(0.08, 0.18, 0.1)
-    const grip = new THREE.Mesh(gripGeo, bodyMat)
-    grip.position.set(0, -0.16, 0.1)
-    grip.rotation.x = 0.3
-    group.add(grip)
-
-    // Magazine
-    const magGeo = new THREE.BoxGeometry(0.08, 0.2, 0.12)
-    const mag = new THREE.Mesh(magGeo, bodyMat)
-    mag.position.set(0, -0.18, -0.05)
-    group.add(mag)
-
-    // Scope for sniper
+    // === Muzzle device (different per weapon) ===
+    const muzzleZ = -bodyLen / 2 - barrelLen
     if (id === 'sniper') {
-      const scopeGeo = new THREE.CylinderGeometry(0.05, 0.05, 0.25, 8)
-      const scopeMat = new THREE.MeshStandardMaterial({ color: 0x0a0a0a, roughness: 0.2, metalness: 0.9 })
+      // Suppressor (long cylinder)
+      const suppGeo = new THREE.CylinderGeometry(0.035, 0.035, 0.18, 16)
+      const supp = new THREE.Mesh(suppGeo, metalMat)
+      supp.rotation.x = Math.PI / 2
+      supp.position.set(0, 0.02, muzzleZ - 0.09)
+      group.add(supp)
+      // Suppressor ridges
+      for (let i = 0; i < 5; i++) {
+        const ring = new THREE.Mesh(new THREE.TorusGeometry(0.036, 0.003, 4, 16), metalMat)
+        ring.rotation.x = Math.PI / 2
+        ring.position.set(0, 0.02, muzzleZ - 0.02 - i * 0.035)
+        group.add(ring)
+      }
+    } else if (id === 'ar' || id === 'smg') {
+      // Flash hider (short cone with prongs)
+      const fhGeo = new THREE.CylinderGeometry(0.028, 0.022, 0.06, 8)
+      const fh = new THREE.Mesh(fhGeo, metalMat)
+      fh.rotation.x = Math.PI / 2
+      fh.position.set(0, 0.02, muzzleZ - 0.03)
+      group.add(fh)
+    } else if (id === 'shotgun') {
+      // Plain bead sight at muzzle
+      const bead = new THREE.Mesh(new THREE.SphereGeometry(0.012, 8, 6), metalMat)
+      bead.position.set(0, 0.04, muzzleZ)
+      group.add(bead)
+    }
+
+    // === Handguard (covers barrel, has ventilation slots) ===
+    if (isLong) {
+      const hgGeo = new THREE.BoxGeometry(0.075, 0.07, barrelLen * 0.55)
+      const hg = new THREE.Mesh(hgGeo, bodyMat)
+      hg.position.set(0, 0.01, -bodyLen / 2 - barrelLen * 0.35)
+      group.add(hg)
+      // Ventilation slots (dark grooves)
+      for (let i = 0; i < 4; i++) {
+        const slot = new THREE.Mesh(new THREE.BoxGeometry(0.08, 0.015, 0.015), rubberMat)
+        slot.position.set(0, 0.045, -bodyLen / 2 - barrelLen * 0.2 - i * 0.06)
+        group.add(slot)
+      }
+    }
+
+    // === Grip (angled, with texture) ===
+    const gripGeo = new THREE.BoxGeometry(0.075, 0.18, 0.09)
+    const grip = new THREE.Mesh(gripGeo, rubberMat)
+    grip.position.set(0, -0.16, 0.10)
+    grip.rotation.x = 0.25
+    group.add(grip)
+    // Grip texture lines
+    for (let i = 0; i < 4; i++) {
+      const line = new THREE.Mesh(new THREE.BoxGeometry(0.078, 0.005, 0.02), accentMat)
+      line.position.set(0, -0.08 - i * 0.035, 0.13 + i * 0.015)
+      line.rotation.x = 0.25
+      group.add(line)
+    }
+
+    // === Trigger guard + trigger ===
+    const guardGeo = new THREE.TorusGeometry(0.025, 0.008, 6, 12, Math.PI)
+    const guard = new THREE.Mesh(guardGeo, metalMat)
+    guard.position.set(0, -0.09, 0.02)
+    guard.rotation.x = Math.PI
+    group.add(guard)
+    // Trigger itself
+    const trigger = new THREE.Mesh(new THREE.BoxGeometry(0.012, 0.025, 0.012), metalMat)
+    trigger.position.set(0, -0.10, 0.03)
+    group.add(trigger)
+
+    // === Magazine ===
+    const magLen = id === 'sniper' ? 0.12 : id === 'shotgun' ? 0.0 : 0.18
+    if (magLen > 0) {
+      // Slightly curved magazine for AR/SMG, straight for pistol/sniper
+      if (id === 'ar' || id === 'smg') {
+        // Curved mag (two angled boxes)
+        const magTop = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.10, 0.10), bodyMat)
+        magTop.position.set(0, -0.18, -0.04)
+        group.add(magTop)
+        const magBot = new THREE.Mesh(new THREE.BoxGeometry(0.07, 0.10, 0.10), bodyMat)
+        magBot.position.set(0, -0.26, -0.06)
+        magBot.rotation.x = -0.2
+        group.add(magBot)
+        // Mag baseplate
+        const base = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.015, 0.105), rubberMat)
+        base.position.set(0, -0.31, -0.07)
+        base.rotation.x = -0.2
+        group.add(base)
+      } else {
+        // Straight mag
+        const mag = new THREE.Mesh(new THREE.BoxGeometry(0.07, magLen, 0.09), bodyMat)
+        mag.position.set(0, -0.10 - magLen / 2, -0.04)
+        group.add(mag)
+        const base = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.015, 0.095), rubberMat)
+        base.position.set(0, -0.10 - magLen, -0.04)
+        group.add(base)
+      }
+    }
+
+    // === Stock (for long weapons) ===
+    if (isLong) {
+      const stockGeo = new THREE.BoxGeometry(0.08, 0.12, 0.18)
+      const stock = new THREE.Mesh(stockGeo, rubberMat)
+      stock.position.set(0, -0.02, 0.28)
+      group.add(stock)
+      // Stock buttpad (rubber)
+      const pad = new THREE.Mesh(new THREE.BoxGeometry(0.085, 0.13, 0.025), new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.95 }))
+      pad.position.set(0, -0.02, 0.38)
+      group.add(pad)
+    }
+
+    // === Charging handle (small detail on the right side) ===
+    if (id === 'ar' || id === 'smg') {
+      const ch = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.015, 0.04), metalMat)
+      ch.position.set(0.06, 0.04, 0.05)
+      group.add(ch)
+    }
+
+    // === Ejection port (dark slot on the right side of receiver) ===
+    if (isLong) {
+      const port = new THREE.Mesh(new THREE.BoxGeometry(0.005, 0.025, 0.08), rubberMat)
+      port.position.set(0.051, 0.02, -0.05)
+      group.add(port)
+    }
+
+    // === Scope mount + scope (for sniper) ===
+    if (id === 'sniper') {
+      // Scope mount rings (two short cylinders)
+      for (const z of [-0.05, 0.05]) {
+        const ring = new THREE.Mesh(new THREE.TorusGeometry(0.045, 0.012, 6, 12), metalMat)
+        ring.rotation.x = Math.PI / 2
+        ring.position.set(0, 0.10, z)
+        group.add(ring)
+      }
+      // Main scope body
+      const scopeGeo = new THREE.CylinderGeometry(0.045, 0.045, 0.32, 16)
+      const scopeMat = new THREE.MeshStandardMaterial({ color: 0x0a0a0a, roughness: 0.25, metalness: 0.85 })
       const scope = new THREE.Mesh(scopeGeo, scopeMat)
       scope.rotation.x = Math.PI / 2
-      scope.position.set(0, 0.12, -0.05)
+      scope.position.set(0, 0.13, 0)
       group.add(scope)
+      // Objective lens (front, larger)
+      const objLens = new THREE.Mesh(new THREE.CircleGeometry(0.04, 16), new THREE.MeshStandardMaterial({ color: 0x223355, roughness: 0.1, metalness: 0.9, emissive: 0x112244, emissiveIntensity: 0.4 }))
+      objLens.position.set(0, 0.13, -0.16)
+      objLens.rotation.y = Math.PI
+      group.add(objLens)
+      // Ocular lens (rear, smaller)
+      const ocuLens = new THREE.Mesh(new THREE.CircleGeometry(0.035, 16), new THREE.MeshStandardMaterial({ color: 0x111111, roughness: 0.1, metalness: 0.9 }))
+      ocuLens.position.set(0, 0.13, 0.16)
+      group.add(ocuLens)
+      // Elevation/windage turrets (small cylinders on top)
+      const turret1 = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.03, 8), metalMat)
+      turret1.position.set(0, 0.17, 0)
+      group.add(turret1)
+      const turret2 = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.018, 0.03, 8), metalMat)
+      turret2.rotation.z = Math.PI / 2
+      turret2.position.set(0.022, 0.13, 0)
+      group.add(turret2)
     }
+
+    // === Foregrip (for AR/SMG — vertical grip under handguard) ===
+    if (id === 'ar' || id === 'smg') {
+      const fg = new THREE.Mesh(new THREE.CylinderGeometry(0.018, 0.02, 0.10, 8), rubberMat)
+      fg.position.set(0, -0.10, -0.18)
+      group.add(fg)
+    }
+
+    // Set cast shadow on all child meshes
+    group.traverse((child) => {
+      if (child instanceof THREE.Mesh) child.castShadow = true
+    })
   }
 
   private spawnInitialEnemies() {
@@ -904,6 +1143,7 @@ export class GameEngine {
       case 'ControlLeft': case 'ControlRight': this.input.crouch = true; e.preventDefault(); break
       case 'KeyR': this.input.reload = true; break
       case 'KeyF': this.input.inspect = true; break
+      case 'KeyG': this.input.throwGrenade = true; break
       case 'Digit1': this.input.switchWeapon = 0; break
       case 'Digit2': this.input.switchWeapon = 1; break
       case 'Digit3': this.input.switchWeapon = 2; break
@@ -1106,6 +1346,8 @@ export class GameEngine {
         this.updateEnemies(dt, t)
         this.updateZone(dt, t)
         this.updateLoot(t)
+        this.updateGrenades(dt, t)
+        this.updateExplosions(dt, t)
         this.updateFloatingDamage(dt, t)
         this.updateTracers(dt, t)
         this.updateImpacts(dt, t)
@@ -1192,6 +1434,43 @@ export class GameEngine {
         rotX += tilt
         // Subtle horizontal sway during reload
         baseX += Math.sin(rp * Math.PI) * 0.05
+      }
+
+      // === Grenade throw animation ===
+      // Weapon (or empty hand) sweeps down and forward, then back up.
+      // 0..0.4: wind back (weapon dips down and back)
+      // 0.4..0.6: throw (weapon sweeps forward fast)
+      // 0.6..1.0: recover to idle
+      if (this.grenadeThrowAnimActive) {
+        const gp = Math.min(1, (t - this.grenadeThrowAnimStart) / this.grenadeThrowAnimDuration)
+        let throwDip = 0
+        let throwForward = 0
+        let throwRotX = 0
+        if (gp < 0.4) {
+          // Wind back
+          const k = gp / 0.4
+          const ease = k * k * (3 - 2 * k)
+          throwDip = -0.15 * ease
+          throwForward = 0.08 * ease // pull back (positive Z = toward camera)
+          throwRotX = -0.4 * ease // tilt back
+        } else if (gp < 0.6) {
+          // Throw forward (fast)
+          const k = (gp - 0.4) / 0.2
+          const ease = k * k * (3 - 2 * k)
+          throwDip = -0.15 + 0.3 * ease // swing up
+          throwForward = 0.08 - 0.4 * ease // push forward
+          throwRotX = -0.4 + 1.0 * ease // tilt forward
+        } else {
+          // Recover
+          const k = (gp - 0.6) / 0.4
+          const ease = 1 - (1 - k) * (1 - k)
+          throwDip = 0.15 * (1 - ease)
+          throwForward = -0.32 * (1 - ease)
+          throwRotX = 0.6 * (1 - ease)
+        }
+        baseY += throwDip
+        baseZ += throwForward
+        rotX += throwRotX
       }
 
       // === Inspect animation ===
@@ -1738,6 +2017,19 @@ export class GameEngine {
       this.inspecting = false
     }
 
+    // Grenade throw (G key) — independent of equipped weapon
+    if (this.input.throwGrenade && this.grenadeCount > 0 && this.gamePhase === 'ground' && !this.inspecting) {
+      if (t - this.grenadeThrowAnimStart > this.grenadeThrowAnimDuration) {
+        this.throwGrenade(t)
+      }
+    }
+    this.input.throwGrenade = false
+
+    // End grenade throw animation
+    if (this.grenadeThrowAnimActive && t - this.grenadeThrowAnimStart > this.grenadeThrowAnimDuration) {
+      this.grenadeThrowAnimActive = false
+    }
+
     // Shooting (blocked while inspecting or reloading)
     if (this.input.shoot && !ws.reloading && !this.inspecting) {
       const interval = 1 / def.fireRate
@@ -1812,10 +2104,410 @@ export class GameEngine {
         this.spawnFloatingDamage(`-${Math.round(dmg)}`, enemyHit.point.clone(), isHead ? '#ff3333' : '#ffaa33')
 
         if (enemy.health <= 0) {
-          this.killEnemy(enemy, t)
+          this.killEnemy(enemy, t, false, isHead)
         } else {
           if (enemy.state === 'patrol') enemy.state = 'chase'
           updateEnemyHealthBar(enemy)
+        }
+      }
+    }
+  }
+
+  // === GRENADE SYSTEM ===
+
+  /**
+   * Throw a grenade: spawn a grenade mesh at the camera, give it a forward+up
+   * arc velocity, start a 2.5s fuse, and trigger the throw animation.
+   */
+  private throwGrenade(t: number) {
+    if (this.grenadeCount <= 0) return
+    this.grenadeCount -= 1
+    this.callbacks.onGrenadeCountChange(this.grenadeCount)
+
+    // Throw animation
+    this.grenadeThrowAnimActive = true
+    this.grenadeThrowAnimStart = t
+
+    // Build grenade mesh
+    const mesh = this.buildGrenadeMesh()
+    // Spawn position: slightly in front of camera, at chest height
+    const origin = new THREE.Vector3()
+    this.camera.getWorldPosition(origin)
+    const forward = new THREE.Vector3()
+    this.camera.getWorldDirection(forward)
+    const spawnPos = origin.clone().add(forward.clone().multiplyScalar(0.6)).add(new THREE.Vector3(0, -0.1, 0))
+    mesh.position.copy(spawnPos)
+    this.scene.add(mesh)
+
+    // Velocity: forward + upward (arc). Use camera yaw for horizontal direction.
+    const yawOnly = forward.clone().setY(0).normalize()
+    const speed = 18
+    const velocity = yawOnly.multiplyScalar(speed).add(new THREE.Vector3(0, 6, 0))
+
+    // Angular velocity (tumbling)
+    const angularVelocity = new THREE.Vector3(
+      (Math.random() - 0.5) * 10,
+      (Math.random() - 0.5) * 10,
+      (Math.random() - 0.5) * 10
+    )
+
+    this.grenades.push({
+      mesh,
+      position: spawnPos.clone(),
+      velocity,
+      angularVelocity,
+      fuseTime: 2.5,
+      exploded: false,
+    })
+
+    this.playSound('throw')
+  }
+
+  /**
+   * Build a detailed grenade mesh: olive-drab body, segmented ridges,
+   * metal top fuse, safety lever (spoon), and pull ring.
+   */
+  private buildGrenadeMesh(): THREE.Group {
+    const group = new THREE.Group()
+
+    const bodyMat = new THREE.MeshStandardMaterial({
+      color: 0x3a4a2a, // olive drab
+      roughness: 0.75,
+      metalness: 0.15,
+    })
+    const metalMat = new THREE.MeshStandardMaterial({
+      color: 0x555555,
+      roughness: 0.35,
+      metalness: 0.9,
+    })
+    const leverMat = new THREE.MeshStandardMaterial({
+      color: 0x777777,
+      roughness: 0.4,
+      metalness: 0.85,
+    })
+
+    // Main body (slightly egg-shaped: scaled sphere)
+    const body = new THREE.Mesh(new THREE.SphereGeometry(0.13, 16, 12), bodyMat)
+    body.scale.set(1, 1.15, 1)
+    body.castShadow = true
+    group.add(body)
+
+    // Segmentation ridges (horizontal bands around the body)
+    for (let i = -2; i <= 2; i++) {
+      const ring = new THREE.Mesh(
+        new THREE.TorusGeometry(0.13, 0.008, 6, 24),
+        new THREE.MeshStandardMaterial({ color: 0x2a3a1a, roughness: 0.9 })
+      )
+      ring.rotation.x = Math.PI / 2
+      ring.position.y = i * 0.045
+      ring.scale.set(1, 1, 1 - Math.abs(i) * 0.15)
+      group.add(ring)
+    }
+
+    // Top fuse neck (small cylinder)
+    const neck = new THREE.Mesh(new THREE.CylinderGeometry(0.04, 0.05, 0.06, 12), metalMat)
+    neck.position.y = 0.16
+    group.add(neck)
+
+    // Top cap (where the striker is)
+    const cap = new THREE.Mesh(new THREE.CylinderGeometry(0.045, 0.04, 0.04, 12), metalMat)
+    cap.position.y = 0.20
+    group.add(cap)
+
+    // Safety lever (spoon) — a flat curved piece along the side
+    const lever = new THREE.Mesh(new THREE.BoxGeometry(0.03, 0.18, 0.05), leverMat)
+    lever.position.set(0.04, 0.12, 0)
+    lever.rotation.z = 0.15
+    group.add(lever)
+
+    // Pull ring (at the top, for the pin)
+    const ring = new THREE.Mesh(new THREE.TorusGeometry(0.025, 0.006, 6, 16), metalMat)
+    ring.position.set(0, 0.24, 0)
+    ring.rotation.x = Math.PI / 2
+    group.add(ring)
+
+    // Pin (going through the cap)
+    const pin = new THREE.Mesh(new THREE.CylinderGeometry(0.005, 0.005, 0.1, 6), metalMat)
+    pin.rotation.z = Math.PI / 2
+    pin.position.set(0, 0.20, 0)
+    group.add(pin)
+
+    return group
+  }
+
+  /**
+   * Update all active grenades: physics (gravity, ground bounce, world collision),
+   * fuse countdown, and detonation.
+   */
+  private updateGrenades(dt: number, t: number) {
+    for (let i = this.grenades.length - 1; i >= 0; i--) {
+      const g = this.grenades[i]
+
+      // Physics
+      g.velocity.y -= 18 * dt // gravity
+      g.position.add(g.velocity.clone().multiplyScalar(dt))
+
+      // Ground bounce
+      if (g.position.y < 0.13) {
+        g.position.y = 0.13
+        g.velocity.y *= -0.4 // bounce damping
+        g.velocity.x *= 0.6
+        g.velocity.z *= 0.6
+      }
+
+      // World bounds
+      const halfWorld = 108
+      g.position.x = Math.max(-halfWorld, Math.min(halfWorld, g.position.x))
+      g.position.z = Math.max(-halfWorld, Math.min(halfWorld, g.position.z))
+
+      // Apply to mesh
+      g.mesh.position.copy(g.position)
+      g.mesh.rotation.x += g.angularVelocity.x * dt
+      g.mesh.rotation.y += g.angularVelocity.y * dt
+      g.mesh.rotation.z += g.angularVelocity.z * dt
+
+      // Fuse countdown
+      g.fuseTime -= dt
+      if (g.fuseTime <= 0 && !g.exploded) {
+        g.exploded = true
+        this.detonateGrenade(g, t)
+        // Remove grenade mesh
+        this.scene.remove(g.mesh)
+        g.mesh.traverse((child) => {
+          if (child instanceof THREE.Mesh) {
+            child.geometry?.dispose()
+            const m = child.material
+            if (Array.isArray(m)) m.forEach((mm) => mm.dispose())
+            else m?.dispose()
+          }
+        })
+        this.grenades.splice(i, 1)
+      }
+    }
+  }
+
+  /**
+   * Detonate a grenade: create explosion effect, deal area damage to enemies + player,
+   * play explosion sound, and add a screen shake.
+   */
+  private detonateGrenade(g: GrenadeState, t: number) {
+    const pos = g.position.clone()
+    const blastRadius = 8
+    const damage = 120
+
+    // Create explosion visual effect
+    this.createExplosion(pos, t)
+
+    // Play explosion sound
+    this.playSound('explosion')
+
+    // Screen shake (add to recoil offset)
+    this.playerRecoilOffset += 0.08
+
+    // Damage enemies within blast radius
+    for (const enemy of this.enemies) {
+      if (!enemy.alive) continue
+      const dist = enemy.mesh.position.distanceTo(pos)
+      if (dist <= blastRadius) {
+        // Falloff: full damage at center, 0 at edge
+        const dmg = damage * (1 - dist / blastRadius)
+        enemy.health -= dmg
+        enemy.hitFlashUntil = t + 0.2
+        if (enemy.health <= 0) {
+          // Kill credit for grenade
+          this.killEnemy(enemy, t, true)
+        } else {
+          updateEnemyHealthBar(enemy)
+          if (enemy.state === 'patrol') enemy.state = 'chase'
+        }
+      }
+    }
+
+    // Damage player if within blast radius
+    const playerDist = this.playerPosition.distanceTo(pos)
+    if (playerDist <= blastRadius) {
+      const dmg = damage * 0.5 * (1 - playerDist / blastRadius)
+      const fromDir = pos.clone().sub(this.playerPosition).setY(0).normalize()
+      this.damagePlayer(dmg, fromDir)
+    }
+  }
+
+  /**
+   * Create a detailed explosion effect: bright flash light, expanding shockwave ring,
+   * fireball sphere, smoke particles, and flying debris.
+   */
+  private createExplosion(pos: THREE.Vector3, t: number) {
+    const group = new THREE.Group()
+    group.position.copy(pos)
+    this.scene.add(group)
+
+    // 1. Bright point light (flash)
+    const light = new THREE.PointLight(0xffaa33, 15, 25, 1.5)
+    light.position.set(0, 1, 0)
+    light.castShadow = false
+    group.add(light)
+
+    // 2. Shockwave ring (flat disc that expands and fades)
+    const shockGeo = new THREE.RingGeometry(0.1, 0.3, 32)
+    const shockMat = new THREE.MeshBasicMaterial({
+      color: 0xffeebb,
+      transparent: true,
+      opacity: 0.9,
+      side: THREE.DoubleSide,
+      fog: false,
+    })
+    const shockwave = new THREE.Mesh(shockGeo, shockMat)
+    shockwave.rotation.x = -Math.PI / 2
+    shockwave.position.y = 0.1
+    group.add(shockwave)
+
+    // 3. Fireball (expanding emissive sphere)
+    const fireballGeo = new THREE.SphereGeometry(0.5, 16, 12)
+    const fireballMat = new THREE.MeshBasicMaterial({
+      color: 0xff6622,
+      transparent: true,
+      opacity: 1,
+      fog: false,
+    })
+    const fireball = new THREE.Mesh(fireballGeo, fireballMat)
+    fireball.position.y = 1
+    group.add(fireball)
+
+    // 4. Smoke particles (dark, expanding upward)
+    const smokeParts: { mesh: THREE.Mesh; vel: THREE.Vector3 }[] = []
+    const smokeMat = new THREE.MeshBasicMaterial({
+      color: 0x333333,
+      transparent: true,
+      opacity: 0.7,
+      fog: false,
+    })
+    for (let i = 0; i < 14; i++) {
+      const size = 0.3 + Math.random() * 0.4
+      const sMesh = new THREE.Mesh(new THREE.SphereGeometry(size, 8, 6), smokeMat.clone())
+      const angle = Math.random() * Math.PI * 2
+      const speed = 2 + Math.random() * 3
+      sMesh.position.set(
+        Math.cos(angle) * 0.3,
+        0.5 + Math.random() * 0.5,
+        Math.sin(angle) * 0.3
+      )
+      const vel = new THREE.Vector3(
+        Math.cos(angle) * speed * 0.3,
+        3 + Math.random() * 4,
+        Math.sin(angle) * speed * 0.3
+      )
+      group.add(sMesh)
+      smokeParts.push({ mesh: sMesh, vel })
+    }
+
+    // 5. Debris (small dark cubes flying outward)
+    const debrisParts: { mesh: THREE.Mesh; vel: THREE.Vector3; angVel: THREE.Vector3 }[] = []
+    const debrisMat = new THREE.MeshStandardMaterial({
+      color: 0x222222,
+      roughness: 0.9,
+    })
+    for (let i = 0; i < 18; i++) {
+      const size = 0.05 + Math.random() * 0.1
+      const dMesh = new THREE.Mesh(new THREE.BoxGeometry(size, size, size), debrisMat)
+      const angle = Math.random() * Math.PI * 2
+      const upward = 4 + Math.random() * 6
+      const speed = 5 + Math.random() * 8
+      dMesh.position.set(0, 0.5, 0)
+      const vel = new THREE.Vector3(
+        Math.cos(angle) * speed,
+        upward,
+        Math.sin(angle) * speed
+      )
+      const angVel = new THREE.Vector3(
+        (Math.random() - 0.5) * 20,
+        (Math.random() - 0.5) * 20,
+        (Math.random() - 0.5) * 20
+      )
+      dMesh.castShadow = true
+      group.add(dMesh)
+      debrisParts.push({ mesh: dMesh, vel, angVel })
+    }
+
+    this.explosions.push({
+      group,
+      bornAt: t,
+      duration: 1.8,
+      light,
+      shockwave,
+      fireball,
+      smokeParts,
+      debrisParts,
+    })
+  }
+
+  /**
+   * Update all active explosion effects: animate shockwave, fireball, smoke, debris.
+   */
+  private updateExplosions(dt: number, t: number) {
+    for (let i = this.explosions.length - 1; i >= 0; i--) {
+      const ex = this.explosions[i]
+      const age = t - ex.bornAt
+      const progress = age / ex.duration
+
+      if (progress >= 1) {
+        // Cleanup
+        this.scene.remove(ex.group)
+        ex.group.traverse((child) => {
+          if (child instanceof THREE.Mesh) {
+            child.geometry?.dispose()
+            const m = child.material
+            if (Array.isArray(m)) m.forEach((mm) => mm.dispose())
+            else m?.dispose()
+          }
+        })
+        this.explosions.splice(i, 1)
+        continue
+      }
+
+      // Light: bright flash that fades quickly
+      ex.light.intensity = 15 * Math.max(0, 1 - progress * 3)
+
+      // Shockwave: expands and fades
+      const swScale = 1 + progress * 25
+      ex.shockwave.scale.set(swScale, swScale, swScale)
+      ;(ex.shockwave.material as THREE.MeshBasicMaterial).opacity = 0.9 * (1 - progress)
+
+      // Fireball: expands and fades (early)
+      const fbScale = 1 + progress * 4
+      ex.fireball.scale.set(fbScale, fbScale, fbScale)
+      ;(ex.fireball.material as THREE.MeshBasicMaterial).opacity = Math.max(0, 1 - progress * 2.5)
+      // Color shift: yellow → orange → dark red
+      const hue = 0.08 - progress * 0.08 // 0.08 = orange-yellow, 0 = red
+      ;(ex.fireball.material as THREE.MeshBasicMaterial).color.setHSL(hue, 1, 0.5)
+
+      // Smoke: rises, expands, fades
+      for (const s of ex.smokeParts) {
+        s.mesh.position.x += s.vel.x * dt
+        s.mesh.position.y += s.vel.y * dt
+        s.mesh.position.z += s.vel.z * dt
+        s.vel.y -= 1.5 * dt // smoke decelerates upward
+        s.vel.multiplyScalar(0.96)
+        s.mesh.scale.setScalar(1 + progress * 2)
+        const mat = s.mesh.material as THREE.MeshBasicMaterial
+        mat.opacity = 0.7 * (1 - progress * 0.8)
+      }
+
+      // Debris: ballistic motion, tumbles
+      for (const d of ex.debrisParts) {
+        d.mesh.position.x += d.vel.x * dt
+        d.mesh.position.y += d.vel.y * dt
+        d.mesh.position.z += d.vel.z * dt
+        d.vel.y -= 18 * dt // gravity
+        d.mesh.rotation.x += d.angVel.x * dt
+        d.mesh.rotation.y += d.angVel.y * dt
+        d.mesh.rotation.z += d.angVel.z * dt
+        // Ground bounce
+        if (d.mesh.position.y < 0.05) {
+          d.mesh.position.y = 0.05
+          d.vel.y *= -0.3
+          d.vel.x *= 0.5
+          d.vel.z *= 0.5
+          d.angVel.multiplyScalar(0.5)
         }
       }
     }
@@ -1907,7 +2599,7 @@ export class GameEngine {
         this.spawnFloatingDamage(`-${Math.round(dmg)}`, enemyHit.point.clone(), isHead ? '#ff3333' : '#ffaa33')
 
         if (enemy.health <= 0) {
-          this.killEnemy(enemy, t)
+          this.killEnemy(enemy, t, false, isHead)
         } else {
           // Alert enemy
           if (enemy.state === 'patrol') {
@@ -1928,7 +2620,7 @@ export class GameEngine {
     this.spawnTracer(origin.clone().add(dir.clone().multiplyScalar(0.5)), endPoint, t)
   }
 
-  private killEnemy(enemy: EnemyStateType, t: number) {
+  private killEnemy(enemy: EnemyStateType, t: number, fromGrenade = false, isHeadshotKill = false) {
     enemy.alive = false
     enemy.state = 'dead'
     enemy.health = 0
@@ -1942,15 +2634,23 @@ export class GameEngine {
 
     this.playerKills += 1
 
+    // Determine weapon used for kill feed + kill banner
+    const weaponId = fromGrenade ? ('knife' as WeaponId) : this.inventory[this.currentWeaponIndex]
+    const weaponName = fromGrenade ? 'Frag Grenade' : WEAPONS[weaponId].name
+
     const entry: KillFeedEntry = {
       id: Date.now() + Math.random(),
       killer: 'You',
       victim: enemy.name,
-      weapon: WEAPONS[this.inventory[this.currentWeaponIndex]].name,
+      weapon: weaponName,
       timestamp: t,
       isPlayer: true,
     }
     this.callbacks.onKillFeed(entry)
+
+    // Trigger Valorant-style kill banner + sound
+    this.callbacks.onKill(weaponId, enemy.name, isHeadshotKill)
+    this.playSound('kill')
 
     // Victory check
     const aliveCount = this.enemies.filter((e) => e.alive).length
@@ -2493,6 +3193,102 @@ export class GameEngine {
         gain.connect(this.masterGain)
         osc.start(tNow)
         osc.stop(tNow + 0.04)
+      } else if (type === 'throw') {
+        // Whoosh sound for grenade throw
+        if (this.noiseBuffer) {
+          const noise = ctx.createBufferSource()
+          noise.buffer = this.noiseBuffer
+          const nGain = ctx.createGain()
+          nGain.gain.setValueAtTime(0.0, tNow)
+          nGain.gain.linearRampToValueAtTime(0.15, tNow + 0.05)
+          nGain.gain.linearRampToValueAtTime(0, tNow + 0.3)
+          const nFilter = ctx.createBiquadFilter()
+          nFilter.type = 'bandpass'
+          nFilter.frequency.setValueAtTime(2000, tNow)
+          nFilter.frequency.exponentialRampToValueAtTime(400, tNow + 0.3)
+          nFilter.Q.value = 1.5
+          noise.connect(nFilter)
+          nFilter.connect(nGain)
+          nGain.connect(this.masterGain)
+          noise.start(tNow, Math.random() * 0.5)
+          noise.stop(tNow + 0.3)
+        }
+      } else if (type === 'explosion') {
+        // Layered boom: low-freq rumble + noise burst + mid crack
+        // 1. Low rumble (sine sweep down)
+        const rumble = ctx.createOscillator()
+        const rumbleGain = ctx.createGain()
+        rumble.type = 'sine'
+        rumble.frequency.setValueAtTime(120, tNow)
+        rumble.frequency.exponentialRampToValueAtTime(30, tNow + 0.6)
+        rumbleGain.gain.setValueAtTime(0.5, tNow)
+        rumbleGain.gain.exponentialRampToValueAtTime(0.001, tNow + 0.8)
+        rumble.connect(rumbleGain)
+        rumbleGain.connect(this.masterGain)
+        rumble.start(tNow)
+        rumble.stop(tNow + 0.8)
+
+        // 2. Noise burst (the crack)
+        if (this.noiseBuffer) {
+          const noise = ctx.createBufferSource()
+          noise.buffer = this.noiseBuffer
+          const nGain = ctx.createGain()
+          nGain.gain.setValueAtTime(0.4, tNow)
+          nGain.gain.exponentialRampToValueAtTime(0.001, tNow + 0.5)
+          const nFilter = ctx.createBiquadFilter()
+          nFilter.type = 'lowpass'
+          nFilter.frequency.setValueAtTime(3000, tNow)
+          nFilter.frequency.exponentialRampToValueAtTime(200, tNow + 0.5)
+          noise.connect(nFilter)
+          nFilter.connect(nGain)
+          nGain.connect(this.masterGain)
+          noise.start(tNow, Math.random() * 0.3)
+          noise.stop(tNow + 0.5)
+        }
+
+        // 3. Mid crack (sharp click)
+        const crack = ctx.createOscillator()
+        const crackGain = ctx.createGain()
+        crack.type = 'square'
+        crack.frequency.setValueAtTime(400, tNow)
+        crack.frequency.exponentialRampToValueAtTime(80, tNow + 0.08)
+        crackGain.gain.setValueAtTime(0.15, tNow)
+        crackGain.gain.exponentialRampToValueAtTime(0.001, tNow + 0.1)
+        crack.connect(crackGain)
+        crackGain.connect(this.masterGain)
+        crack.start(tNow)
+        crack.stop(tNow + 0.1)
+      } else if (type === 'kill') {
+        // Valorant-style kill confirm: two-tone rising chime
+        const notes = [
+          { freq: 880, time: 0, dur: 0.08 },    // A5
+          { freq: 1320, time: 0.06, dur: 0.18 }, // E6
+        ]
+        for (const note of notes) {
+          const osc = ctx.createOscillator()
+          const gain = ctx.createGain()
+          osc.type = 'sine'
+          osc.frequency.value = note.freq
+          gain.gain.setValueAtTime(0, tNow + note.time)
+          gain.gain.linearRampToValueAtTime(0.18, tNow + note.time + 0.01)
+          gain.gain.exponentialRampToValueAtTime(0.001, tNow + note.time + note.dur)
+          osc.connect(gain)
+          gain.connect(this.masterGain)
+          osc.start(tNow + note.time)
+          osc.stop(tNow + note.time + note.dur)
+        }
+        // Add a soft high shimmer
+        const shimmer = ctx.createOscillator()
+        const shimmerGain = ctx.createGain()
+        shimmer.type = 'triangle'
+        shimmer.frequency.setValueAtTime(2640, tNow + 0.05)
+        shimmerGain.gain.setValueAtTime(0, tNow + 0.05)
+        shimmerGain.gain.linearRampToValueAtTime(0.06, tNow + 0.08)
+        shimmerGain.gain.exponentialRampToValueAtTime(0.001, tNow + 0.25)
+        shimmer.connect(shimmerGain)
+        shimmerGain.connect(this.masterGain)
+        shimmer.start(tNow + 0.05)
+        shimmer.stop(tNow + 0.25)
       } else if (type === 'parachute') {
         // Wind whoosh
         if (this.noiseBuffer) {
