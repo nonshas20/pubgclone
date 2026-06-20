@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, useCallback } from 'react'
 import { GameEngine, HudState, PhaseInfo } from '@/lib/game/engine'
-import { WeaponId, KillFeedEntry, GameStats } from '@/lib/game/types'
+import { WeaponId, KillFeedEntry, GameStats, Difficulty, DIFFICULTIES } from '@/lib/game/types'
 import * as THREE from 'three'
 import HUD from './HUD'
 
@@ -24,6 +24,7 @@ export default function Game() {
   const [hitMarker, setHitMarker] = useState<{ id: number; headshot: boolean } | null>(null)
   const [pickups, setPickups] = useState<{ id: number; label: string }[]>([])
   const [sensitivity, setSensitivity] = useState(0.0022)
+  const [difficulty, setDifficulty] = useState<Difficulty>('normal')
   const [finalStats, setFinalStats] = useState<GameStats | null>(null)
   const [pointerLocked, setPointerLocked] = useState(false)
   const [paused, setPaused] = useState(false)
@@ -114,7 +115,7 @@ export default function Game() {
         setGamePhase(phase)
         setPhaseInfo(info)
       },
-    })
+    }, difficulty)
     engine.setSensitivity(sensitivity)
     engine.start()
     engineRef.current = engine
@@ -126,7 +127,7 @@ export default function Game() {
     setTimeout(() => {
       canvasRef.current?.requestPointerLock()
     }, 100)
-  }, [sensitivity])
+  }, [sensitivity, difficulty])
 
   // Track pointer lock state
   useEffect(() => {
@@ -280,23 +281,54 @@ export default function Game() {
                 <div><span className="text-cyan-400">WASD</span> — Move</div>
                 <div><span className="text-cyan-400">MOUSE</span> — Look</div>
                 <div><span className="text-cyan-400">LEFT CLICK</span> — Shoot</div>
-                <div><span className="text-cyan-400">RIGHT CLICK</span> — ADS Aim</div>
+                <div><span className="text-cyan-400">RIGHT CLICK</span> — Scope / ADS</div>
                 <div><span className="text-cyan-400">SPACE</span> — Jump</div>
                 <div><span className="text-cyan-400">SHIFT</span> — Sprint</div>
                 <div><span className="text-cyan-400">CTRL</span> — Crouch</div>
                 <div><span className="text-cyan-400">R</span> — Reload</div>
-                <div><span className="text-cyan-400">1-5</span> — Switch Weapons</div>
+                <div><span className="text-cyan-400">F</span> — Inspect Weapon</div>
+                <div><span className="text-cyan-400">1-6</span> — Switch Weapons (1=Knife)</div>
                 <div><span className="text-cyan-400">ESC</span> — Pause</div>
               </div>
             </div>
 
-            <div className="bg-black/50 backdrop-blur-sm border border-red-500/30 rounded-lg p-4 mb-8 text-left">
+            <div className="bg-black/50 backdrop-blur-sm border border-red-500/30 rounded-lg p-4 mb-6 text-left">
               <h2 className="text-red-400 font-bold text-sm mb-2 font-mono">▶ OBJECTIVE</h2>
               <p className="text-stone-300 text-sm font-mono leading-relaxed">
                 Fly in on the cargo plane, then <span className="text-cyan-400 font-bold">press SPACE</span> to
                 parachute onto Erangel. Loot weapons, armor, and medkits. Survive the shrinking
-                blue zone against 25 enemies. Last player standing wins
+                blue zone against <span className="text-yellow-400 font-bold">{DIFFICULTIES[difficulty].enemyCount} enemies</span>.
+                Last player standing wins
                 <span className="text-yellow-400 font-bold"> "WINNER WINNER CHICKEN DINNER!"</span>
+              </p>
+            </div>
+
+            {/* Difficulty selector */}
+            <div className="bg-black/50 backdrop-blur-sm border border-cyan-500/30 rounded-lg p-4 mb-8 text-left">
+              <h2 className="text-cyan-400 font-bold text-sm mb-3 font-mono">▶ DIFFICULTY</h2>
+              <div className="grid grid-cols-4 gap-2 mb-2">
+                {(Object.keys(DIFFICULTIES) as Difficulty[]).map((d) => {
+                  const cfg = DIFFICULTIES[d]
+                  const isActive = difficulty === d
+                  return (
+                    <button
+                      key={d}
+                      onClick={() => setDifficulty(d)}
+                      className={`px-2 py-2 rounded-md font-mono font-bold text-xs transition-all border-2 ${
+                        isActive
+                          ? 'bg-white/10 text-white scale-105'
+                          : 'bg-black/40 text-stone-400 border-white/5 hover:bg-black/60'
+                      }`}
+                      style={isActive ? { borderColor: cfg.color, color: cfg.color } : {}}
+                    >
+                      {cfg.label}
+                    </button>
+                  )
+                })}
+              </div>
+              <p className="text-stone-400 text-xs font-mono">
+                <span style={{ color: DIFFICULTIES[difficulty].color }}>●</span>{' '}
+                {DIFFICULTIES[difficulty].description}
               </p>
             </div>
 

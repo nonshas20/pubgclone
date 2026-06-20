@@ -1,6 +1,82 @@
 import * as THREE from 'three'
 
-export type WeaponId = 'pistol' | 'smg' | 'ar' | 'sniper' | 'shotgun'
+export type WeaponId = 'knife' | 'pistol' | 'smg' | 'ar' | 'sniper' | 'shotgun'
+
+export type Difficulty = 'easy' | 'normal' | 'hard' | 'insane'
+
+export interface DifficultyConfig {
+  id: Difficulty
+  label: string
+  description: string
+  enemyCount: number
+  enemyAccuracy: number // 0..1 multiplier on hit chance
+  enemyDamage: number // multiplier
+  enemyFireRate: number // multiplier (lower = slower shots)
+  enemyHealth: number
+  enemyDetectionRange: number // meters
+  zoneDamageMultiplier: number
+  startingArmor: number
+  color: string
+}
+
+export const DIFFICULTIES: Record<Difficulty, DifficultyConfig> = {
+  easy: {
+    id: 'easy',
+    label: 'EASY',
+    description: '15 enemies · low accuracy · slow reactions · start with armor',
+    enemyCount: 15,
+    enemyAccuracy: 0.45,
+    enemyDamage: 0.6,
+    enemyFireRate: 1.5, // 1.5x slower shots
+    enemyHealth: 70,
+    enemyDetectionRange: 22,
+    zoneDamageMultiplier: 0.6,
+    startingArmor: 50,
+    color: '#22dd44',
+  },
+  normal: {
+    id: 'normal',
+    label: 'NORMAL',
+    description: '25 enemies · balanced combat · standard zone damage',
+    enemyCount: 25,
+    enemyAccuracy: 1.0,
+    enemyDamage: 1.0,
+    enemyFireRate: 1.0,
+    enemyHealth: 100,
+    enemyDetectionRange: 30,
+    zoneDamageMultiplier: 1.0,
+    startingArmor: 0,
+    color: '#ffcc33',
+  },
+  hard: {
+    id: 'hard',
+    label: 'HARD',
+    description: '35 enemies · high accuracy · fast reactions · lethal zone',
+    enemyCount: 35,
+    enemyAccuracy: 1.4,
+    enemyDamage: 1.4,
+    enemyFireRate: 0.75, // 25% faster shots
+    enemyHealth: 130,
+    enemyDetectionRange: 40,
+    zoneDamageMultiplier: 1.6,
+    startingArmor: 0,
+    color: '#ff8833',
+  },
+  insane: {
+    id: 'insane',
+    label: 'INSANE',
+    description: '50 enemies · pinpoint accuracy · instant aggression · brutal zone',
+    enemyCount: 50,
+    enemyAccuracy: 1.8,
+    enemyDamage: 1.8,
+    enemyFireRate: 0.5, // 2x faster shots
+    enemyHealth: 160,
+    enemyDetectionRange: 55,
+    zoneDamageMultiplier: 2.5,
+    startingArmor: 0,
+    color: '#ff3333',
+  },
+}
 
 export interface WeaponDef {
   id: WeaponId
@@ -16,6 +92,8 @@ export interface WeaponDef {
   pellets?: number // for shotgun
   color: number
   fov: number // ADS fov
+  isMelee?: boolean // true for knife
+  meleeRange?: number // melee hit range in meters
 }
 
 export interface WeaponState {
@@ -78,6 +156,22 @@ export interface GameStats {
 }
 
 export const WEAPONS: Record<WeaponId, WeaponDef> = {
+  knife: {
+    id: 'knife',
+    name: 'Karambit',
+    damage: 55,
+    fireRate: 2, // 2 swings per second
+    magSize: 0,
+    reloadTime: 0,
+    range: 3,
+    spread: 0,
+    auto: false,
+    recoil: 0,
+    color: 0x4a4a4a,
+    fov: 70,
+    isMelee: true,
+    meleeRange: 3.2,
+  },
   pistol: {
     id: 'pistol',
     name: 'P92 Pistol',
@@ -90,7 +184,7 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
     auto: false,
     recoil: 0.006,
     color: 0x888888,
-    fov: 70,
+    fov: 60,
   },
   smg: {
     id: 'smg',
@@ -104,7 +198,7 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
     auto: true,
     recoil: 0.005,
     color: 0x6b6b6b,
-    fov: 70,
+    fov: 65,
   },
   ar: {
     id: 'ar',
@@ -118,7 +212,7 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
     auto: true,
     recoil: 0.008,
     color: 0x4a4a4a,
-    fov: 65,
+    fov: 50,
   },
   sniper: {
     id: 'sniper',
@@ -132,7 +226,7 @@ export const WEAPONS: Record<WeaponId, WeaponDef> = {
     auto: false,
     recoil: 0.025,
     color: 0x2a2a2a,
-    fov: 35,
+    fov: 18,
   },
   shotgun: {
     id: 'shotgun',

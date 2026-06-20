@@ -74,16 +74,89 @@ export default function HUD({
         />
       )}
 
-      {/* Crosshair */}
-      <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
-        <svg width="40" height="40" viewBox="0 0 40 40">
-          <line x1="20" y1="6" x2="20" y2="14" stroke="white" strokeWidth="2" strokeOpacity="0.85" />
-          <line x1="20" y1="26" x2="20" y2="34" stroke="white" strokeWidth="2" strokeOpacity="0.85" />
-          <line x1="6" y1="20" x2="14" y2="20" stroke="white" strokeWidth="2" strokeOpacity="0.85" />
-          <line x1="26" y1="20" x2="34" y2="20" stroke="white" strokeWidth="2" strokeOpacity="0.85" />
-          <circle cx="20" cy="20" r="1.5" fill="white" />
-        </svg>
-      </div>
+      {/* === Sniper scope overlay === */}
+      {hud.isSniperScope && (
+        <div className="absolute inset-0 z-20">
+          {/* Black vignette with circular cutout (looking through the scope tube) */}
+          <div
+            className="absolute inset-0"
+            style={{
+              background:
+                'radial-gradient(circle at center, transparent 28%, rgba(0,0,0,0.85) 32%, rgba(0,0,0,1) 50%)',
+            }}
+          />
+          {/* Outer scope ring (thin metallic shadow) */}
+          <div
+            className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2 rounded-full"
+            style={{
+              width: '38vmin',
+              height: '38vmin',
+              border: '2px solid rgba(20,20,20,0.95)',
+              boxShadow:
+                '0 0 0 4px rgba(40,40,40,0.6), inset 0 0 20px rgba(0,0,0,0.8)',
+            }}
+          />
+          {/* Scope crosshair (mil-dot style: thin cross + center dot + tick marks) */}
+          <svg
+            className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2"
+            width="38vmin"
+            height="38vmin"
+            viewBox="0 0 400 400"
+          >
+            {/* Center crosshair lines */}
+            <line x1="0" y1="200" x2="400" y2="200" stroke="#111" strokeWidth="1.5" />
+            <line x1="200" y1="0" x2="200" y2="400" stroke="#111" strokeWidth="1.5" />
+            {/* Mil-dot markers on horizontal line */}
+            {[60, 100, 140, 260, 300, 340].map((x) => (
+              <circle key={x} cx={x} cy={200} r="2" fill="#111" />
+            ))}
+            {/* Mil-dot markers on vertical line */}
+            {[60, 100, 140, 260, 300, 340].map((y) => (
+              <circle key={y} cx={200} cy={y} r="2" fill="#111" />
+            ))}
+            {/* Center red dot */}
+            <circle cx="200" cy="200" r="2.5" fill="#cc2222" />
+            {/* Range estimation marks (lower vertical) */}
+            <line x1="190" y1="260" x2="210" y2="260" stroke="#111" strokeWidth="1" />
+            <line x1="185" y1="300" x2="215" y2="300" stroke="#111" strokeWidth="1" />
+            <line x1="180" y1="340" x2="220" y2="340" stroke="#111" strokeWidth="1" />
+          </svg>
+        </div>
+      )}
+
+      {/* === Normal crosshair (hidden when scoped sniper, dimmed when ADS non-sniper) === */}
+      {!hud.isSniperScope && (
+        <div
+          className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2"
+          style={{
+            opacity: hud.adsActive && !weaponDef.isMelee ? 0 : 1,
+            transition: 'opacity 0.1s',
+          }}
+        >
+          <svg width="40" height="40" viewBox="0 0 40 40">
+            <line x1="20" y1="6" x2="20" y2="14" stroke="white" strokeWidth="2" strokeOpacity="0.85" />
+            <line x1="20" y1="26" x2="20" y2="34" stroke="white" strokeWidth="2" strokeOpacity="0.85" />
+            <line x1="6" y1="20" x2="14" y2="20" stroke="white" strokeWidth="2" strokeOpacity="0.85" />
+            <line x1="26" y1="20" x2="34" y2="20" stroke="white" strokeWidth="2" strokeOpacity="0.85" />
+            <circle cx="20" cy="20" r="1.5" fill="white" />
+          </svg>
+        </div>
+      )}
+
+      {/* ADS center dot (when ADS-ing any non-sniper weapon — iron sights) */}
+      {hud.adsActive && !hud.isSniperScope && !weaponDef.isMelee && (
+        <div className="absolute left-1/2 top-1/2 -translate-x-1/2 -translate-y-1/2">
+          <div
+            style={{
+              width: '4px',
+              height: '4px',
+              background: '#ff3333',
+              borderRadius: '50%',
+              boxShadow: '0 0 4px rgba(255,0,0,0.6)',
+            }}
+          />
+        </div>
+      )}
 
       {/* Hit marker */}
       {hitMarker && (
@@ -295,13 +368,17 @@ export default function HUD({
       <div className="absolute bottom-4 right-4 flex flex-col items-end gap-1">
         <div className="px-4 py-2 rounded-md bg-black/65 backdrop-blur-sm border border-white/10 font-mono">
           <div className="text-[10px] text-stone-400 leading-none mb-0.5">{weaponDef.name}</div>
-          <div className="flex items-baseline gap-1.5">
-            <span className={`text-3xl font-bold ${hud.ammo === 0 ? 'text-red-500' : 'text-white'}`}>
-              {hud.ammo}
-            </span>
-            <span className="text-stone-400 text-lg">/</span>
-            <span className="text-stone-400 text-lg">{hud.reserve}</span>
-          </div>
+          {weaponDef.isMelee ? (
+            <div className="text-2xl font-bold text-yellow-400">∞ MELEE</div>
+          ) : (
+            <div className="flex items-baseline gap-1.5">
+              <span className={`text-3xl font-bold ${hud.ammo === 0 ? 'text-red-500' : 'text-white'}`}>
+                {hud.ammo}
+              </span>
+              <span className="text-stone-400 text-lg">/</span>
+              <span className="text-stone-400 text-lg">{hud.reserve}</span>
+            </div>
+          )}
         </div>
         {/* Reload progress */}
         {reloading && (
@@ -309,11 +386,12 @@ export default function HUD({
             RELOADING... {Math.round(reloadProgress * 100)}%
           </div>
         )}
-        {/* Weapon slots */}
-        <div className="flex gap-1.5 mt-1">
-          {(['pistol', 'smg', 'ar', 'shotgun', 'sniper'] as WeaponId[]).map((wid, idx) => {
+        {/* Weapon slots — 1=knife, 2=pistol, 3=smg, 4=ar, 5=shotgun, 6=sniper */}
+        <div className="flex gap-1.5 mt-1 flex-wrap justify-end max-w-[280px]">
+          {(['knife', 'pistol', 'smg', 'ar', 'shotgun', 'sniper'] as WeaponId[]).map((wid, idx) => {
             const has = hud.inventory.includes(wid)
             const isActive = hud.currentWeapon === wid
+            const label = wid === 'knife' ? 'Karambit' : WEAPONS[wid].name.split(' ')[0]
             return (
               <div
                 key={wid}
@@ -325,7 +403,7 @@ export default function HUD({
                     : 'bg-black/40 text-stone-600 border border-white/5 line-through'
                 }`}
               >
-                <span className="opacity-60">{idx + 1}</span> {WEAPONS[wid].name.split(' ')[0]}
+                <span className="opacity-60">{idx + 1}</span> {label}
               </div>
             )
           })}

@@ -9,6 +9,9 @@ import {
   EnemyState as EnemyStateType,
   KillFeedEntry,
   GameStats,
+  Difficulty,
+  DifficultyConfig,
+  DIFFICULTIES,
 } from './types'
 
 export interface GameCallbacks {
@@ -48,6 +51,10 @@ export interface HudState {
   zoneCenter: { x: number; z: number }
   zoneRadius: number
   inventory: WeaponId[]
+  // ADS scope info for HUD overlay (vignette + crosshair)
+  adsActive: boolean
+  adsProgress: number // 0..1, how far ADS has lerped
+  isSniperScope: boolean // true when current weapon is sniper + ADS
 }
 
 interface InputState {
@@ -61,6 +68,7 @@ interface InputState {
   shoot: boolean
   ads: boolean
   reload: boolean
+  inspect: boolean // F key pressed
   switchWeapon: number // -1 = none, 0-4 = weapon slot
 }
 
@@ -95,11 +103,11 @@ export class GameEngine {
   private victory = false
 
   // Weapons
-  private inventory: WeaponId[] = ['pistol']
+  private inventory: WeaponId[] = ['knife', 'pistol']
   private currentWeaponIndex = 0
   private weapons: Map<WeaponId, WeaponState> = new Map()
   private viewmodel: THREE.Group
-  private viewmodelWeapon: THREE.Mesh | null = null
+  private viewmodelWeapon: THREE.Object3D | null = null
   private muzzleFlash: THREE.PointLight
   private muzzleFlashMesh: THREE.Mesh
   private muzzleFlashUntil = 0
@@ -123,8 +131,19 @@ export class GameEngine {
     shoot: false,
     ads: false,
     reload: false,
+    inspect: false,
     switchWeapon: -1,
   }
+
+  // Inspect animation state
+  private inspecting = false
+  private inspectStart = 0
+  private inspectDuration = 3.0 // seconds
+
+  // Reload animation state (tracked separately from weapon reload state)
+  private reloadAnimStart = 0
+  private reloadAnimActive = false
+  private reloadAnimDuration = 0
 
   private pointerLocked = false
 
@@ -188,52 +207,100 @@ export class GameEngine {
   // Floating damage ID counter
   private floatingDamageId = 0
 
-  constructor(canvas: HTMLCanvasElement, callbacks: GameCallbacks) {
+  // Difficulty
+  private difficulty: DifficultyConfig = DIFFICULTIES.normal
+
+  // Atmospheric fog (secondary linear layer)
+  private farFogColor: THREE.Color = new THREE.Color(0xb8c8d8)
+  private farFogNear = 120
+  private farFogFar = 260
+
+  // Sun reference (for shadow camera updates as player moves)
+  private sun: THREE.DirectionalLight | null = null
+
+  // Environment map (for IBL reflections)
+  private envMap: THREE.Texture | null = null
+
+  constructor(canvas: HTMLCanvasElement, callbacks: GameCallbacks, difficulty: Difficulty = 'normal') {
     this.canvas = canvas
     this.callbacks = callbacks
+    this.difficulty = DIFFICULTIES[difficulty]
 
-    // Renderer
+    // Renderer — enhanced for "ray-traced-style" visuals:
+    // VSM shadow maps (soft, penumbra-like), high-res, ACES tone mapping.
     this.renderer = new THREE.WebGLRenderer({
       canvas,
       antialias: true,
       powerPreference: 'high-performance',
+      stencil: false,
     })
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2))
     this.renderer.setSize(window.innerWidth, window.innerHeight)
     this.renderer.shadowMap.enabled = true
-    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap
+    // VSM gives softer, more cinematic shadows than PCFSoft
+    this.renderer.shadowMap.type = THREE.VSMShadowMap
     this.renderer.outputColorSpace = THREE.SRGBColorSpace
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping
-    this.renderer.toneMappingExposure = 1.05
+    this.renderer.toneMappingExposure = 1.1
 
-    // Scene
+    // Scene — layered atmospheric fog (exponential density + linear far fog).
+    // Background color used as the fog tint for seamless depth blending.
+    const skyColor = new THREE.Color(0x9bb8d3)
     this.scene = new THREE.Scene()
-    this.scene.background = new THREE.Color(0x9bb8d3)
-    this.scene.fog = new THREE.Fog(0x9bb8d3, 60, 220)
+    this.scene.background = skyColor
+    // Primary exponential fog (atmospheric haze near ground)
+    this.scene.fog = new THREE.FogExp2(0x9bb8d3, 0.012)
+    // Secondary linear fog for distant fade — applied as a custom field
+    // and used in the render loop for an extra layered tint.
+    this.farFogColor = new THREE.Color(0xb8c8d8)
+    this.farFogNear = 120
+    this.farFogFar = 260
 
     // Camera
     this.camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.05, 500)
     this.camera.position.copy(this.playerPosition)
 
-    // Lighting
-    const ambient = new THREE.AmbientLight(0xb0c4de, 0.55)
+    // === Image-based lighting environment (for "ray-traced" reflections) ===
+    // Generate a PMREM-encoded environment map from a procedural sky scene so
+    // MeshStandardMaterial gets glossy reflections on metal/painted surfaces.
+    this.buildEnvironmentMap()
+
+    // Lighting — 3-point setup with high-quality sun shadows
+    const ambient = new THREE.AmbientLight(0xb0c4de, 0.35)
     this.scene.add(ambient)
 
-    const sun = new THREE.DirectionalLight(0xfff4d4, 1.4)
+    // Key light (sun): bigger shadow map + soft VSM for ray-traced-style penumbra
+    const sun = new THREE.DirectionalLight(0xfff4d4, 1.8)
     sun.position.set(60, 90, 40)
     sun.castShadow = true
-    sun.shadow.mapSize.set(2048, 2048)
+    sun.shadow.mapSize.set(4096, 4096)
     sun.shadow.camera.near = 1
     sun.shadow.camera.far = 300
-    sun.shadow.camera.left = -100
-    sun.shadow.camera.right = 100
-    sun.shadow.camera.top = 100
-    sun.shadow.camera.bottom = -100
-    sun.shadow.bias = -0.0005
+    sun.shadow.camera.left = -120
+    sun.shadow.camera.right = 120
+    sun.shadow.camera.top = 120
+    sun.shadow.camera.bottom = -120
+    sun.shadow.bias = -0.0003
+    // VSM-specific settings for softer edges
+    sun.shadow.radius = 4
+    sun.shadow.blurSamples = 16
     this.scene.add(sun)
+    this.scene.add(sun.target)
+    this.sun = sun
 
-    const hemi = new THREE.HemisphereLight(0x9bb8d3, 0x4a5a3a, 0.4)
+    // Fill light (sky bounce) — softer, no shadows
+    const fill = new THREE.DirectionalLight(0x88aacc, 0.35)
+    fill.position.set(-50, 40, -30)
+    this.scene.add(fill)
+
+    // Hemisphere light: sky color from above, ground color from below (ambient bounce)
+    const hemi = new THREE.HemisphereLight(0x9bb8d3, 0x4a5a3a, 0.5)
     this.scene.add(hemi)
+
+    // Rim light from behind for character/edge separation
+    const rim = new THREE.DirectionalLight(0xffd9a0, 0.25)
+    rim.position.set(-30, 20, -60)
+    this.scene.add(rim)
 
     // World
     this.world = buildWorld()
@@ -262,6 +329,9 @@ export class GameEngine {
     this.camera.add(this.viewmodel)
     this.scene.add(this.camera)
 
+    // Raycaster needs camera reference for sprite raycasting (enemy health bars / name labels)
+    this.raycaster.camera = this.camera
+
     // Muzzle flash light
     this.muzzleFlash = new THREE.PointLight(0xffaa33, 0, 8)
     this.muzzleFlash.position.set(0.2, -0.15, -0.8)
@@ -278,8 +348,10 @@ export class GameEngine {
     this.muzzleFlashMesh.position.set(0.2, -0.15, -0.8)
     this.viewmodel.add(this.muzzleFlashMesh)
 
-    // Initial weapon
+    // Initial weapons: knife (default, slot 1) + pistol (slot 2)
+    this.initWeaponState('knife', 0, 0)
     this.initWeaponState('pistol', 15, 60)
+    this.currentWeaponIndex = 0 // start with knife equipped
     this.buildViewmodel()
 
     // Zone mesh (cylinder)
@@ -311,6 +383,9 @@ export class GameEngine {
     // Spawn loot
     this.spawnInitialLoot()
 
+    // Apply difficulty starting armor
+    this.playerArmor = Math.min(100, this.difficulty.startingArmor)
+
     // Clock
     this.clock = new THREE.Clock()
     this.startTime = performance.now() / 1000
@@ -321,6 +396,76 @@ export class GameEngine {
     this.playerPosition.set(this.planePathStart.x, this.planePathStart.y, this.planePathStart.z)
     this.playerVelocity.set(0, 0, 0)
     this.playSound('plane')
+  }
+
+  /**
+   * Generate a procedural sky environment map for image-based lighting (IBL).
+   * This gives MeshStandardMaterial realistic reflections on metal/painted
+   * surfaces — a "ray-traced-like" effect without true hardware RT.
+   */
+  private buildEnvironmentMap() {
+    try {
+      const pmrem = new THREE.PMREMGenerator(this.renderer)
+      // Build a tiny procedural scene as the env source: gradient sky + sun disk
+      const envScene = new THREE.Scene()
+      // Sky dome (gradient via vertex colors on a large sphere)
+      const skyGeo = new THREE.SphereGeometry(100, 32, 16)
+      const skyMat = new THREE.MeshBasicMaterial({
+        side: THREE.BackSide,
+        vertexColors: true,
+      })
+      const colors = new Float32Array(skyGeo.attributes.position.count * 3)
+      const top = new THREE.Color(0x4a7fb0) // sky zenith
+      const mid = new THREE.Color(0x9bb8d3) // horizon
+      const bot = new THREE.Color(0xcdd8e0) // hazy ground
+      const pos = skyGeo.attributes.position
+      for (let i = 0; i < pos.count; i++) {
+        const y = pos.getY(i) / 100 // -1..1
+        let c: THREE.Color
+        if (y > 0) {
+          c = mid.clone().lerp(top, y)
+        } else {
+          c = mid.clone().lerp(bot, -y)
+        }
+        colors[i * 3] = c.r
+        colors[i * 3 + 1] = c.g
+        colors[i * 3 + 2] = c.b
+      }
+      skyGeo.setAttribute('color', new THREE.BufferAttribute(colors, 3))
+      const skyDome = new THREE.Mesh(skyGeo, skyMat)
+      envScene.add(skyDome)
+
+      // Sun disk (bright spot for highlight reflection)
+      const sunGeo = new THREE.SphereGeometry(8, 16, 16)
+      const sunMat = new THREE.MeshBasicMaterial({ color: 0xfff4d4 })
+      const sunMesh = new THREE.Mesh(sunGeo, sunMat)
+      sunMesh.position.set(60, 70, 40)
+      envScene.add(sunMesh)
+
+      // Ground plane (subtle green for ground bounce color)
+      const groundGeo = new THREE.PlaneGeometry(200, 200)
+      const groundMat = new THREE.MeshBasicMaterial({ color: 0x4a5a3a })
+      const ground = new THREE.Mesh(groundGeo, groundMat)
+      ground.rotation.x = -Math.PI / 2
+      ground.position.y = -10
+      envScene.add(ground)
+
+      const envRT = pmrem.fromScene(envScene, 0.04)
+      this.envMap = envRT.texture
+      this.scene.environment = this.envMap
+
+      // Cleanup
+      pmrem.dispose()
+      skyGeo.dispose()
+      skyMat.dispose()
+      sunGeo.dispose()
+      sunMat.dispose()
+      groundGeo.dispose()
+      groundMat.dispose()
+    } catch (e) {
+      // Environment map is optional — silently ignore if WebGL runs out of memory
+      console.warn('Environment map generation failed:', e)
+    }
   }
 
   private buildPlane(): THREE.Group {
@@ -452,16 +597,117 @@ export class GameEngine {
   }
 
   private buildViewmodel() {
-    // Clear old weapon mesh
+    // Clear old weapon group (and dispose all child meshes/geometries/materials)
     if (this.viewmodelWeapon) {
       this.viewmodel.remove(this.viewmodelWeapon)
-      this.viewmodelWeapon.geometry.dispose()
-      ;(this.viewmodelWeapon.material as THREE.Material).dispose()
+      this.viewmodelWeapon.traverse((child) => {
+        if (child instanceof THREE.Mesh) {
+          child.geometry?.dispose()
+          const mat = child.material
+          if (Array.isArray(mat)) mat.forEach((m) => m.dispose())
+          else mat?.dispose()
+        }
+      })
     }
     const id = this.inventory[this.currentWeaponIndex]
     const def = WEAPONS[id]
     const group = new THREE.Group()
 
+    if (def.isMelee) {
+      this.buildKnifeViewmodel(group, def)
+    } else {
+      this.buildGunViewmodel(group, id, def)
+    }
+
+    group.position.set(0.25, -0.22, -0.45)
+    group.rotation.y = -0.05
+    this.viewmodel.add(group)
+    this.viewmodelWeapon = group
+  }
+
+  /**
+   * Build a Karambit-style knife: curved blade (swept forward), finger ring at the back.
+   * Held blade-forward (tactical grip).
+   */
+  private buildKnifeViewmodel(group: THREE.Group, _def: typeof WEAPONS[WeaponId]) {
+    const steelMat = new THREE.MeshStandardMaterial({
+      color: 0xc8ccd0,
+      roughness: 0.18,
+      metalness: 0.95,
+      envMapIntensity: 1.5,
+    })
+    const handleMat = new THREE.MeshStandardMaterial({
+      color: 0x1a1a1a,
+      roughness: 0.7,
+      metalness: 0.2,
+    })
+    const ringMat = new THREE.MeshStandardMaterial({
+      color: 0x2a2a2a,
+      roughness: 0.4,
+      metalness: 0.7,
+    })
+
+    // Handle (short grip, held in fist)
+    const handle = new THREE.Mesh(
+      new THREE.BoxGeometry(0.06, 0.06, 0.18),
+      handleMat
+    )
+    handle.position.set(0, 0, 0.05)
+    group.add(handle)
+
+    // Finger ring (the signature karambit ring at the back of the handle)
+    const ring = new THREE.Mesh(
+      new THREE.TorusGeometry(0.05, 0.018, 12, 24),
+      ringMat
+    )
+    ring.position.set(0, 0, 0.18)
+    ring.rotation.x = Math.PI / 2 // ring faces the player
+    group.add(ring)
+
+    // Curved blade: built from a custom BufferGeometry shaped like a tiger claw.
+    // We'll approximate it with a flattened, swept wedge using a Shape + ExtrudeGeometry.
+    const bladeShape = new THREE.Shape()
+    bladeShape.moveTo(0, 0)
+    bladeShape.quadraticCurveTo(0.08, 0.10, 0.05, 0.28) // outer curve (sharp edge)
+    bladeShape.quadraticCurveTo(0.02, 0.34, -0.04, 0.30) // tip
+    bladeShape.quadraticCurveTo(-0.02, 0.20, -0.03, 0.08) // inner curve (spine)
+    bladeShape.lineTo(0, 0)
+    const bladeGeo = new THREE.ExtrudeGeometry(bladeShape, {
+      depth: 0.015,
+      bevelEnabled: true,
+      bevelThickness: 0.003,
+      bevelSize: 0.003,
+      bevelSegments: 2,
+    })
+    // Center the blade on Z
+    bladeGeo.translate(0, 0, -0.0075)
+    const blade = new THREE.Mesh(bladeGeo, steelMat)
+    blade.position.set(0, 0, -0.05) // blade extends forward (negative Z = into screen)
+    blade.rotation.x = -Math.PI / 2 // blade points forward (away from camera)
+    group.add(blade)
+
+    // Secondary edge highlight (thin emissive line on the cutting edge)
+    const edgeMat = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.1,
+      metalness: 1.0,
+      emissive: 0x335577,
+      emissiveIntensity: 0.4,
+    })
+    const edge = new THREE.Mesh(
+      new THREE.BoxGeometry(0.005, 0.30, 0.008),
+      edgeMat
+    )
+    edge.position.set(0.04, -0.13, -0.05)
+    edge.rotation.x = -0.15
+    group.add(edge)
+
+    // Position the whole knife so it's visible in the bottom-right like a held blade
+    // (already applied via group.position above; here we just center the blade nicely)
+    group.scale.setScalar(1.2)
+  }
+
+  private buildGunViewmodel(group: THREE.Group, id: WeaponId, def: typeof WEAPONS[WeaponId]) {
     // Main body
     const bodyGeo = new THREE.BoxGeometry(0.12, 0.16, 0.6)
     const bodyMat = new THREE.MeshStandardMaterial({
@@ -503,16 +749,11 @@ export class GameEngine {
       scope.position.set(0, 0.12, -0.05)
       group.add(scope)
     }
-
-    group.position.set(0.25, -0.22, -0.45)
-    group.rotation.y = -0.05
-    this.viewmodelWeapon = body // we add the whole group though
-    this.viewmodel.add(group)
-    this.viewmodelWeapon = group as unknown as THREE.Mesh
   }
 
   private spawnInitialEnemies() {
-    const count = 25
+    const count = this.difficulty.enemyCount
+    const health = this.difficulty.enemyHealth
     for (let i = 0; i < count; i++) {
       const angle = (i / count) * Math.PI * 2 + Math.random() * 0.5
       const dist = 25 + Math.random() * 80
@@ -521,6 +762,9 @@ export class GameEngine {
       // Avoid spawning right on top of player
       if (Math.sqrt(x * x + z * z) < 15) continue
       const enemy = createEnemy(new THREE.Vector3(x, 0, z))
+      enemy.health = health
+      enemy.maxHealth = health
+      updateEnemyHealthBar(enemy)
       this.scene.add(enemy.mesh)
       this.enemies.push(enemy)
     }
@@ -659,11 +903,13 @@ export class GameEngine {
       case 'ShiftLeft': case 'ShiftRight': this.input.sprint = true; break
       case 'ControlLeft': case 'ControlRight': this.input.crouch = true; e.preventDefault(); break
       case 'KeyR': this.input.reload = true; break
+      case 'KeyF': this.input.inspect = true; break
       case 'Digit1': this.input.switchWeapon = 0; break
       case 'Digit2': this.input.switchWeapon = 1; break
       case 'Digit3': this.input.switchWeapon = 2; break
       case 'Digit4': this.input.switchWeapon = 3; break
       case 'Digit5': this.input.switchWeapon = 4; break
+      case 'Digit6': this.input.switchWeapon = 5; break
       case 'KeyQ':
         // Quick swap to previous weapon
         if (this.inventory.length > 1) {
@@ -698,7 +944,9 @@ export class GameEngine {
 
   private onMouseMove = (e: MouseEvent) => {
     if (!this.pointerLocked) return
-    const mult = this.input.ads ? 0.5 : 1
+    // Sensitivity scales with FOV ratio so scoped aiming feels precise.
+    // (camera.fov / 75) means: when zoomed in to fov=18, mult ≈ 0.24 (4x slower).
+    const mult = this.camera.fov / 75
     this.targetYaw -= e.movementX * this.sensitivity * mult
     this.targetPitch -= e.movementY * this.sensitivity * mult
     this.targetPitch = Math.max(-Math.PI / 2 + 0.05, Math.min(Math.PI / 2 - 0.05, this.targetPitch))
@@ -800,10 +1048,13 @@ export class GameEngine {
 
     const enemyTargets: THREE.Object3D[] = []
     for (const e of this.enemies) {
-      if (e.alive) enemyTargets.push(e.mesh)
+      if (!e.alive) continue
+      e.mesh.traverse((child) => {
+        if (child.isMesh) enemyTargets.push(child)
+      })
     }
     const worldHits = this.raycaster.intersectObjects(this.world.group.children, true)
-    const enemyHits = this.raycaster.intersectObjects(enemyTargets, true)
+    const enemyHits = this.raycaster.intersectObjects(enemyTargets, false)
 
     return {
       origin: { x: origin.x, y: origin.y, z: origin.z },
@@ -880,8 +1131,10 @@ export class GameEngine {
       const def = WEAPONS[this.inventory[this.currentWeaponIndex]]
       const targetFov = this.input.ads ? def.fov : 75
       const targetAds = this.input.ads ? 1 : 0
-      this.adsProgress += (targetAds - this.adsProgress) * Math.min(1, dt * 12)
-      this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * 10)
+      // Snappy ADS-in (faster), slightly slower ADS-out for a weighty feel
+      const adsSpeed = this.input.ads ? 18 : 10
+      this.adsProgress += (targetAds - this.adsProgress) * Math.min(1, dt * adsSpeed)
+      this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * adsSpeed)
       this.camera.updateProjectionMatrix()
     } else {
       // Wider FOV while flying
@@ -892,14 +1145,129 @@ export class GameEngine {
 
     // Viewmodel position based on ADS (only show on ground)
     if (this.viewmodelWeapon) {
-      this.viewmodelWeapon.visible = this.gamePhase === 'ground'
+      const currentWeaponId = this.inventory[this.currentWeaponIndex]
+      // Hide the gun viewmodel when fully scoped with sniper (scope overlay takes over)
+      const sniperScoped =
+        currentWeaponId === 'sniper' && this.input.ads && this.adsProgress > 0.6
+      this.viewmodelWeapon.visible = this.gamePhase === 'ground' && !sniperScoped
       const adsOffset = this.adsProgress
-      this.viewmodelWeapon.position.x = 0.25 - adsOffset * 0.25
-      this.viewmodelWeapon.position.y = -0.22 + adsOffset * 0.18
-      this.viewmodelWeapon.position.z = -0.45 + adsOffset * 0.15
+
+      // Base position (ADS lerps weapon toward camera center)
+      let baseX = 0.25 - adsOffset * 0.25
+      let baseY = -0.22 + adsOffset * 0.18
+      let baseZ = -0.45 + adsOffset * 0.15
+      let rotX = 0
+      let rotY = -0.05
+      let rotZ = 0
+
       // Slight bob while moving
       const bobAmount = this.playerOnGround && this.playerSpeed > 1 ? Math.sin(t * 12) * 0.012 * (1 - adsOffset) : 0
-      this.viewmodelWeapon.position.y += bobAmount
+      baseY += bobAmount
+
+      // === Reload animation ===
+      // Weapon dips down, tilts forward, then snaps back up at the end.
+      // The animation runs over reloadAnimDuration, with two phases:
+      //  - 0..0.7: dip down + tilt forward (eject mag)
+      //  - 0.7..1.0: snap back up (insert mag)
+      if (this.reloadAnimActive) {
+        const rp = Math.min(1, (t - this.reloadAnimStart) / this.reloadAnimDuration)
+        let dip: number
+        let tilt: number
+        if (rp < 0.7) {
+          // Ease-in dip
+          const k = rp / 0.7
+          const ease = k * k * (3 - 2 * k) // smoothstep
+          dip = -0.18 * ease
+          tilt = 0.5 * ease
+        } else {
+          // Snap back
+          const k = (rp - 0.7) / 0.3
+          const ease = 1 - (1 - k) * (1 - k) // ease-out
+          dip = -0.18 * (1 - ease)
+          tilt = 0.5 * (1 - ease)
+        }
+        baseY += dip
+        rotX += tilt
+        // Subtle horizontal sway during reload
+        baseX += Math.sin(rp * Math.PI) * 0.05
+      }
+
+      // === Inspect animation ===
+      // For guns: weapon lifts and rotates for showcase.
+      // For knife: signature karambit finger-spin flourish (full 360° around the grip).
+      if (this.inspecting) {
+        const ip = Math.min(1, (t - this.inspectStart) / this.inspectDuration)
+        const currentWeaponId = this.inventory[this.currentWeaponIndex]
+        const isKnife = !!WEAPONS[currentWeaponId].isMelee
+
+        if (isKnife) {
+          // === Knife inspect: spin flourish ===
+          // 0..0.15: bring knife up to center
+          // 0.15..0.85: two full spins around Z axis (finger through ring)
+          // 0.85..1.0: return to idle
+          let lift = 0
+          let spin = 0
+          let tilt = 0
+          if (ip < 0.15) {
+            const k = ip / 0.15
+            const ease = k * k * (3 - 2 * k)
+            lift = 0.20 * ease
+            tilt = -0.3 * ease
+          } else if (ip < 0.85) {
+            const k = (ip - 0.15) / 0.7
+            // Two full rotations around Z (the spin axis through the grip)
+            spin = k * Math.PI * 4
+            lift = 0.20
+            tilt = -0.3
+          } else {
+            const k = (ip - 0.85) / 0.15
+            const ease = 1 - (1 - k) * (1 - k)
+            lift = 0.20 * (1 - ease)
+            spin = Math.PI * 4 * (1 - ease)
+            tilt = -0.3 * (1 - ease)
+          }
+          baseY += lift
+          baseZ += 0.05
+          rotX += tilt
+          rotZ += spin
+        } else {
+          // === Gun inspect: lift + slow showcase rotation ===
+          let lift = 0
+          let rotInspectX = 0
+          let rotInspectY = 0
+          let rotInspectZ = 0
+          if (ip < 0.2) {
+            const k = ip / 0.2
+            const ease = k * k * (3 - 2 * k)
+            lift = 0.15 * ease
+            rotInspectX = -0.4 * ease
+            rotInspectY = 0.6 * ease
+            rotInspectZ = 0.3 * ease
+          } else if (ip < 0.8) {
+            const k = (ip - 0.2) / 0.6
+            // Slow continuous rotation during showcase
+            lift = 0.15
+            rotInspectX = -0.4 + Math.sin(k * Math.PI * 2) * 0.1
+            rotInspectY = 0.6 + Math.sin(k * Math.PI * 2) * 0.25
+            rotInspectZ = 0.3 + Math.cos(k * Math.PI * 2) * 0.1
+          } else {
+            const k = (ip - 0.8) / 0.2
+            const ease = 1 - (1 - k) * (1 - k)
+            lift = 0.15 * (1 - ease)
+            rotInspectX = -0.4 * (1 - ease)
+            rotInspectY = 0.6 * (1 - ease)
+            rotInspectZ = 0.3 * (1 - ease)
+          }
+          baseY += lift
+          baseZ += 0.1 // bring weapon a bit closer to camera
+          rotX += rotInspectX
+          rotY += rotInspectY
+          rotZ += rotInspectZ
+        }
+      }
+
+      this.viewmodelWeapon.position.set(baseX, baseY, baseZ)
+      this.viewmodelWeapon.rotation.set(rotX, rotY, rotZ)
     }
 
     // Muzzle flash
@@ -922,6 +1290,33 @@ export class GameEngine {
     if (t < this.damageFlashUntil) {
       // already rendered via HUD overlay; just track time
     }
+
+    // Follow shadow camera: keep the sun's shadow frustum centered on the
+    // player so high-detail shadows are always present near the camera.
+    if (this.sun) {
+      const shadowSize = 80
+      this.sun.position.set(
+        this.playerPosition.x + 60,
+        this.playerPosition.y + 90,
+        this.playerPosition.z + 40
+      )
+      this.sun.target.position.copy(this.playerPosition)
+      this.sun.target.updateMatrixWorld()
+      const cam = this.sun.shadow.camera as THREE.OrthographicCamera
+      cam.left = -shadowSize
+      cam.right = shadowSize
+      cam.top = shadowSize
+      cam.bottom = -shadowSize
+      cam.updateProjectionMatrix()
+    }
+
+    // Layered atmospheric fog: tint the clear color toward the far fog color
+    // based on camera height (lower = hazier). This simulates low-lying fog
+    // without changing the scene's existing FogExp2 density.
+    const altitudeFactor = Math.max(0, Math.min(1, (80 - this.playerPosition.y) / 80))
+    const bgColor = (this.scene.background as THREE.Color) || new THREE.Color(0x9bb8d3)
+    const fogTint = bgColor.clone().lerp(this.farFogColor, altitudeFactor * 0.4)
+    this.renderer.setClearColor(fogTint, 1)
 
     this.renderer.render(this.scene, this.camera)
   }
@@ -1227,7 +1622,8 @@ export class GameEngine {
     const dz = this.playerPosition.z - this.zoneCenter.z
     const distFromCenter = Math.sqrt(dx * dx + dz * dz)
     if (distFromCenter > this.zoneRadius) {
-      this.damagePlayer(this.zoneDamagePerSecond * dt, new THREE.Vector3(0, 0, 0), true)
+      const dmg = this.zoneDamagePerSecond * this.difficulty.zoneDamageMultiplier * dt
+      this.damagePlayer(dmg, new THREE.Vector3(0, 0, 0), true)
     }
   }
 
@@ -1283,7 +1679,7 @@ export class GameEngine {
     // Weapon switch — use slot map: 0=pistol, 1=smg, 2=ar, 3=shotgun, 4=sniper
     if (this.input.switchWeapon >= 0) {
       const slotIdx = this.input.switchWeapon
-      const slotOrder: WeaponId[] = ['pistol', 'smg', 'ar', 'shotgun', 'sniper']
+      const slotOrder: WeaponId[] = ['knife', 'pistol', 'smg', 'ar', 'shotgun', 'sniper']
       const targetId = slotOrder[slotIdx]
       const invIdx = this.inventory.indexOf(targetId)
       if (invIdx >= 0 && invIdx !== this.currentWeaponIndex) {
@@ -1291,6 +1687,9 @@ export class GameEngine {
         this.buildViewmodel()
         this.callbacks.onWeaponSwitch(this.inventory[invIdx])
         this.playSound('switch')
+        // Cancel any active inspect/reload anim — the new weapon starts fresh
+        this.inspecting = false
+        this.reloadAnimActive = false
       }
       this.input.switchWeapon = -1
     }
@@ -1303,6 +1702,10 @@ export class GameEngine {
     if (this.input.reload && !ws.reloading && ws.ammo < def.magSize && ws.reserve > 0) {
       ws.reloading = true
       ws.reloadStart = t
+      // Trigger reload animation
+      this.reloadAnimActive = true
+      this.reloadAnimStart = t
+      this.reloadAnimDuration = def.reloadTime
       this.playSound('reload')
     }
     this.input.reload = false
@@ -1316,15 +1719,33 @@ export class GameEngine {
         ws.ammo += take
         ws.reserve -= take
         ws.reloading = false
+        this.reloadAnimActive = false
         this.callbacks.onReloadStateChange(false, 0)
       }
     }
 
-    // Shooting
-    if (this.input.shoot && !ws.reloading) {
+    // Inspect (F key) — start the inspect animation, block shooting while active
+    if (this.input.inspect && !this.inspecting && !ws.reloading && this.gamePhase === 'ground') {
+      this.inspecting = true
+      this.inspectStart = t
+    }
+    this.input.inspect = false
+
+    // End inspect after duration
+    if (this.inspecting && t - this.inspectStart > this.inspectDuration) {
+      this.inspecting = false
+    }
+
+    // Shooting (blocked while inspecting or reloading)
+    if (this.input.shoot && !ws.reloading && !this.inspecting) {
       const interval = 1 / def.fireRate
       if (t - ws.lastShot >= interval) {
-        if (ws.ammo > 0) {
+        if (def.isMelee) {
+          // Knife: melee swing (no ammo cost)
+          this.meleeAttack(t)
+          ws.lastShot = t
+          this.input.shoot = false // single swing per click
+        } else if (ws.ammo > 0) {
           this.shoot(t)
           ws.ammo -= 1
           ws.lastShot = t
@@ -1333,6 +1754,66 @@ export class GameEngine {
           // auto reload
           this.input.reload = true
           this.playSound('empty')
+        }
+      }
+    }
+  }
+
+  /**
+   * Knife melee attack: cast a short ray forward; if it hits an enemy within
+   * melee range, deal damage. Also triggers a swing animation overlay.
+   */
+  private meleeAttack(t: number) {
+    const def = WEAPONS[this.inventory[this.currentWeaponIndex]]
+    const range = def.meleeRange ?? 3
+
+    // Trigger swing animation (reuse reload anim infra for a quick dip/swing)
+    this.reloadAnimActive = true
+    this.reloadAnimStart = t
+    this.reloadAnimDuration = 0.35 // short swing
+
+    // Play a swing sound (reuse 'switch' click as a stand-in whoosh)
+    this.playSound('switch')
+
+    // Cast a short ray from camera
+    const origin = new THREE.Vector3()
+    this.camera.getWorldPosition(origin)
+    const dir = new THREE.Vector3()
+    this.camera.getWorldDirection(dir)
+    this.raycaster.set(origin, dir)
+    this.raycaster.far = range
+
+    // Collect enemy meshes (skip sprites — same fix as fireRay)
+    const enemyTargets: THREE.Object3D[] = []
+    for (const e of this.enemies) {
+      if (!e.alive) continue
+      e.mesh.traverse((child) => {
+        if (child.isMesh) enemyTargets.push(child)
+      })
+    }
+    const enemyHits = this.raycaster.intersectObjects(enemyTargets, false)
+
+    if (enemyHits.length > 0) {
+      const enemyHit = enemyHits[0]
+      // Find which enemy by walking up the parent chain
+      let obj: THREE.Object3D | null = enemyHit.object
+      while (obj && !this.enemies.some((e) => e.mesh === obj)) {
+        obj = obj.parent
+      }
+      const enemy = obj ? this.enemies.find((e) => e.mesh === obj) : null
+      if (enemy && enemy.alive) {
+        const isHead = enemyHit.object === enemy.headMesh || enemyHit.object.userData.part === 'head'
+        const dmg = isHead ? def.damage * 1.8 : def.damage
+        enemy.health -= dmg
+        enemy.hitFlashUntil = t + 0.15
+        this.callbacks.onHitMarker(isHead)
+        this.spawnFloatingDamage(`-${Math.round(dmg)}`, enemyHit.point.clone(), isHead ? '#ff3333' : '#ffaa33')
+
+        if (enemy.health <= 0) {
+          this.killEnemy(enemy, t)
+        } else {
+          if (enemy.state === 'patrol') enemy.state = 'chase'
+          updateEnemyHealthBar(enemy)
         }
       }
     }
@@ -1361,7 +1842,9 @@ export class GameEngine {
     this.camera.getWorldDirection(dir)
 
     // Apply spread
-    const spread = def.spread * (this.input.ads ? 0.3 : 1) * (this.playerSpeed > 4 ? 2 : 1)
+    // Spread: ADS gives a big accuracy bonus (especially for sniper, which is already 0.002).
+    // Moving while not ADS-ing doubles the spread.
+    const spread = def.spread * (this.input.ads ? 0.15 : 1) * (this.playerSpeed > 4 ? 2 : 1)
     dir.x += (Math.random() - 0.5) * spread
     dir.y += (Math.random() - 0.5) * spread
     dir.z += (Math.random() - 0.5) * spread
@@ -1384,16 +1867,21 @@ export class GameEngine {
     // Check enemies first
     this.raycaster.set(origin, dir)
     this.raycaster.far = def.range
+    // Raycaster.camera is required for sprite raycasting (set in constructor);
+    // we still exclude sprites from enemy raycast targets so bullets don't
+    // collide with floating health bars / name labels.
 
-    // Collect enemy parts
+    // Collect only Mesh children of each enemy (skip sprites)
     const enemyTargets: THREE.Object3D[] = []
     for (const e of this.enemies) {
       if (!e.alive) continue
-      enemyTargets.push(e.mesh)
+      e.mesh.traverse((child) => {
+        if (child.isMesh) enemyTargets.push(child)
+      })
     }
 
     const worldHits = this.raycaster.intersectObjects(this.world.group.children, true)
-    const enemyHits = this.raycaster.intersectObjects(enemyTargets, true)
+    const enemyHits = this.raycaster.intersectObjects(enemyTargets, false)
 
     const worldDist = worldHits.length > 0 ? worldHits[0].distance : Infinity
     const enemyHit = enemyHits.length > 0 ? enemyHits[0] : null
@@ -1521,8 +2009,8 @@ export class GameEngine {
           e.mesh.position.z += (tz / td) * 1.5 * dt
           e.mesh.rotation.y = Math.atan2(tx, tz)
         }
-        // Detect player if close
-        if (distXZ < 30 && Math.abs(dy) < 4) {
+        // Detect player if close (range scaled by difficulty)
+        if (distXZ < this.difficulty.enemyDetectionRange && Math.abs(dy) < 4) {
           // Line of sight check
           if (this.hasLineOfSight(e.mesh.position.clone().setY(1.7), playerPos)) {
             e.state = 'chase'
@@ -1550,10 +2038,10 @@ export class GameEngine {
           e.mesh.rotation.y = Math.atan2(dx, dz)
         }
 
-        // Shoot if has LOS and within range
+        // Shoot if has LOS and within range (fire rate scaled by difficulty)
         if (distXZ < 50 && Math.abs(dy) < 6) {
           if (this.hasLineOfSight(e.mesh.position.clone().setY(1.7), playerPos)) {
-            const fireInterval = 0.8 + Math.random() * 0.6
+            const fireInterval = (0.8 + Math.random() * 0.6) * this.difficulty.enemyFireRate
             if (t - e.lastShot > fireInterval) {
               this.enemyShoot(e, playerPos, t)
               e.lastShot = t
@@ -1612,8 +2100,8 @@ export class GameEngine {
     // Origin: enemy chest height
     const origin = enemy.mesh.position.clone().setY(1.5)
     const dir = playerPos.clone().sub(origin).normalize()
-    // Add some inaccuracy
-    const inaccuracy = 0.04
+    // Add some inaccuracy (higher difficulty = tighter shots)
+    const inaccuracy = 0.04 / Math.max(0.5, this.difficulty.enemyAccuracy)
     dir.x += (Math.random() - 0.5) * inaccuracy
     dir.y += (Math.random() - 0.5) * inaccuracy * 0.5
     dir.z += (Math.random() - 0.5) * inaccuracy
@@ -1623,12 +2111,13 @@ export class GameEngine {
     const endPoint = origin.clone().add(dir.multiplyScalar(80))
     this.spawnTracer(origin, endPoint, t)
 
-    // Hit chance based on distance
+    // Hit chance based on distance (scaled by difficulty accuracy multiplier)
     const dist = origin.distanceTo(playerPos)
-    const hitChance = Math.max(0.1, Math.min(0.7, 1 - dist / 80)) * 0.5
+    const baseHitChance = Math.max(0.1, Math.min(0.7, 1 - dist / 80)) * 0.5
+    const hitChance = Math.min(0.95, baseHitChance * this.difficulty.enemyAccuracy)
     if (Math.random() < hitChance) {
-      // Damage
-      const dmg = 8 + Math.random() * 10
+      // Damage (scaled by difficulty)
+      const dmg = (8 + Math.random() * 10) * this.difficulty.enemyDamage
       const fromDir = enemy.mesh.position.clone().sub(playerPos).setY(0).normalize()
       this.damagePlayer(dmg, fromDir)
     }
@@ -1662,7 +2151,7 @@ export class GameEngine {
         if (!this.inventory.includes(wId)) {
           this.inventory.push(wId)
           // Sort inventory by slot
-          const order: WeaponId[] = ['pistol', 'smg', 'ar', 'shotgun', 'sniper']
+          const order: WeaponId[] = ['knife', 'pistol', 'smg', 'ar', 'shotgun', 'sniper']
           this.inventory.sort((a, b) => order.indexOf(a) - order.indexOf(b))
           this.initWeaponState(wId, WEAPONS[wId].magSize, WEAPONS[wId].magSize * 2)
           // Switch to new weapon
@@ -1851,6 +2340,13 @@ export class GameEngine {
       zoneCenter: { x: this.zoneCenter.x, z: this.zoneCenter.z },
       zoneRadius: this.zoneRadius,
       inventory: [...this.inventory],
+      adsActive: this.input.ads && this.gamePhase === 'ground',
+      adsProgress: this.adsProgress,
+      isSniperScope:
+        this.input.ads &&
+        this.gamePhase === 'ground' &&
+        this.inventory[this.currentWeaponIndex] === 'sniper' &&
+        this.adsProgress > 0.6, // only show scope overlay when fully ADS'd
     })
   }
 
