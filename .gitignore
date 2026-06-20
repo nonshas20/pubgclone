@@ -52,3 +52,14 @@ prompt
 server.log
 # Skills directory
 /skills/
+
+# Project artifacts not needed for the open-source release
+/download/
+/upload/
+/.zscripts/
+/db/
+/examples/
+/mini-services/
+
+# Keep bun.lock tracked (uncomment to ignore)
+# bun.lock
