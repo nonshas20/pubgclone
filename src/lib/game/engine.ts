@@ -22,6 +22,15 @@ export interface GameCallbacks {
   onWeaponSwitch: (weapon: WeaponId) => void
   onZoneUpdate: (radius: number, nextShrinkIn: number, phase: number) => void
   onReloadStateChange: (reloading: boolean, progress: number) => void
+  onPhaseChange: (phase: 'plane' | 'parachute' | 'ground', info: PhaseInfo) => void
+}
+
+export interface PhaseInfo {
+  altitude: number
+  canDeploy: boolean
+  planeProgress: number // 0..1
+  parachuteOpen: boolean
+  message: string
 }
 
 export interface HudState {
@@ -38,6 +47,7 @@ export interface HudState {
   enemies: { x: number; z: number; alive: boolean; angle: number }[]
   zoneCenter: { x: number; z: number }
   zoneRadius: number
+  inventory: WeaponId[]
 }
 
 interface InputState {
@@ -117,6 +127,20 @@ export class GameEngine {
   }
 
   private pointerLocked = false
+
+  // Game phase: 'plane' -> 'parachute' -> 'ground'
+  private gamePhase: 'plane' | 'parachute' | 'ground' = 'plane'
+  private phaseStartTime = 0
+  private planeMesh: THREE.Group | null = null
+  private planePathStart = new THREE.Vector3(-180, 80, -120)
+  private planePathEnd = new THREE.Vector3(180, 80, 120)
+  private parachuteMesh: THREE.Group | null = null
+  private parachuteOpen = false
+  private parachuteDeployedAt = 0
+  private parachuteAutoOpenHeight = 25 // auto-open at this height
+  private contrailPoints: THREE.Vector3[] = []
+  private contrailLine: THREE.Line | null = null
+  private contrailMeshes: THREE.Mesh[] = []
 
   // Blue zone
   private zoneCenter = new THREE.Vector3(0, 0, 0)
@@ -272,6 +296,15 @@ export class GameEngine {
     this.zoneMesh.position.set(0, 30, 0)
     this.scene.add(this.zoneMesh)
 
+    // Plane (used during deploy phase)
+    this.planeMesh = this.buildPlane()
+    this.scene.add(this.planeMesh)
+
+    // Parachute (used during parachute phase)
+    this.parachuteMesh = this.buildParachute()
+    this.parachuteMesh.visible = false
+    this.scene.add(this.parachuteMesh)
+
     // Spawn enemies
     this.spawnInitialEnemies()
 
@@ -281,6 +314,130 @@ export class GameEngine {
     // Clock
     this.clock = new THREE.Clock()
     this.startTime = performance.now() / 1000
+
+    // Place player on the plane initially
+    this.gamePhase = 'plane'
+    this.phaseStartTime = this.startTime
+    this.playerPosition.set(this.planePathStart.x, this.planePathStart.y, this.planePathStart.z)
+    this.playerVelocity.set(0, 0, 0)
+    this.playSound('plane')
+  }
+
+  private buildPlane(): THREE.Group {
+    const plane = new THREE.Group()
+    const bodyMat = new THREE.MeshStandardMaterial({ color: 0xcccccc, roughness: 0.6, metalness: 0.3 })
+    const accentMat = new THREE.MeshStandardMaterial({ color: 0x2244aa, roughness: 0.5, metalness: 0.4 })
+    const windowMat = new THREE.MeshStandardMaterial({ color: 0x113355, roughness: 0.2, metalness: 0.8, emissive: 0x224488, emissiveIntensity: 0.3 })
+
+    // Fuselage
+    const fuselage = new THREE.Mesh(new THREE.CylinderGeometry(2.2, 1.8, 22, 16), bodyMat)
+    fuselage.rotation.z = Math.PI / 2
+    fuselage.castShadow = true
+    plane.add(fuselage)
+
+    // Nose cone
+    const nose = new THREE.Mesh(new THREE.ConeGeometry(2.2, 4, 16), bodyMat)
+    nose.rotation.z = -Math.PI / 2
+    nose.position.x = 13
+    plane.add(nose)
+
+    // Tail cone
+    const tail = new THREE.Mesh(new THREE.ConeGeometry(1.8, 3, 16), bodyMat)
+    tail.rotation.z = Math.PI / 2
+    tail.position.x = -12.5
+    plane.add(tail)
+
+    // Wings (main)
+    const wing = new THREE.Mesh(new THREE.BoxGeometry(6, 0.4, 16), accentMat)
+    wing.position.set(1, 0, 0)
+    wing.castShadow = true
+    plane.add(wing)
+
+    // Tail wings (horizontal)
+    const tailWingH = new THREE.Mesh(new THREE.BoxGeometry(3, 0.3, 8), accentMat)
+    tailWingH.position.set(-10, 0, 0)
+    plane.add(tailWingH)
+
+    // Vertical stabilizer
+    const tailFin = new THREE.Mesh(new THREE.BoxGeometry(3, 4, 0.3), accentMat)
+    tailFin.position.set(-10, 2, 0)
+    plane.add(tailFin)
+
+    // Engines under wings
+    for (const z of [-5, 5]) {
+      const engine = new THREE.Mesh(new THREE.CylinderGeometry(0.8, 0.8, 3, 12), bodyMat)
+      engine.rotation.z = Math.PI / 2
+      engine.position.set(1, -1.5, z)
+      plane.add(engine)
+      // Engine intake (dark)
+      const intake = new THREE.Mesh(new THREE.CircleGeometry(0.7, 12), new THREE.MeshStandardMaterial({ color: 0x111111 }))
+      intake.position.set(2.5, -1.5, z)
+      intake.rotation.y = Math.PI / 2
+      plane.add(intake)
+    }
+
+    // Windows row
+    for (let i = -6; i <= 6; i++) {
+      const w = new THREE.Mesh(new THREE.BoxGeometry(0.4, 0.5, 0.5), windowMat)
+      w.position.set(i * 1.3, 0.5, 1.8)
+      plane.add(w)
+      const w2 = w.clone()
+      w2.position.z = -1.8
+      plane.add(w2)
+    }
+
+    // Stripe
+    const stripe = new THREE.Mesh(new THREE.BoxGeometry(20, 0.3, 0.1), accentMat)
+    stripe.position.set(0, -0.5, 2.2)
+    plane.add(stripe)
+    const stripe2 = stripe.clone()
+    stripe2.position.z = -2.2
+    plane.add(stripe2)
+
+    return plane
+  }
+
+  private buildParachute(): THREE.Group {
+    const group = new THREE.Group()
+    // Canopy (dome)
+    const canopyGeo = new THREE.SphereGeometry(3, 16, 8, 0, Math.PI * 2, 0, Math.PI / 2)
+    const canopyMat = new THREE.MeshStandardMaterial({
+      color: 0xff8833,
+      roughness: 0.7,
+      side: THREE.DoubleSide,
+    })
+    const canopy = new THREE.Mesh(canopyGeo, canopyMat)
+    canopy.scale.set(1, 0.7, 1)
+    canopy.position.y = 4.5
+    group.add(canopy)
+
+    // Canopy panels (alternating colors)
+    const panelMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.7, side: THREE.DoubleSide })
+    for (let i = 0; i < 8; i++) {
+      const panel = new THREE.Mesh(
+        new THREE.SphereGeometry(2.95, 16, 8, (i / 8) * Math.PI * 2, Math.PI / 4, 0, Math.PI / 2),
+        i % 2 === 0 ? panelMat : canopyMat
+      )
+      panel.scale.set(1, 0.7, 1)
+      panel.position.y = 4.5
+      group.add(panel)
+    }
+
+    // Suspension lines
+    const lineMat = new THREE.LineBasicMaterial({ color: 0x222222, transparent: true, opacity: 0.7 })
+    for (let i = 0; i < 8; i++) {
+      const angle = (i / 8) * Math.PI * 2
+      const points = [
+        new THREE.Vector3(Math.cos(angle) * 2.9, 4.5, Math.sin(angle) * 2.9),
+        new THREE.Vector3(0, 1.7, 0),
+      ]
+      const geo = new THREE.BufferGeometry().setFromPoints(points)
+      const line = new THREE.Line(geo, lineMat)
+      group.add(line)
+    }
+
+    group.visible = false
+    return group
   }
 
   private initWeaponState(id: WeaponId, ammo: number, reserve: number) {
@@ -407,9 +564,64 @@ export class GameEngine {
     this.bindEvents()
     this.clock.start()
     this.startTime = performance.now() / 1000
-    // Schedule first zone shrink 45s after start
-    this.zoneNextShrinkAt = this.startTime + 45
+    this.phaseStartTime = this.startTime
+    // Schedule first zone shrink 90s after start (gives time for plane + parachute)
+    this.zoneNextShrinkAt = this.startTime + 90
     this.loop()
+  }
+
+  // Player presses Space to jump out of plane
+  public deployFromPlane() {
+    if (this.gamePhase !== 'plane') return
+    this.transitionToParachute()
+  }
+
+  private transitionToParachute() {
+    this.gamePhase = 'parachute'
+    this.phaseStartTime = performance.now() / 1000
+    this.parachuteOpen = false
+    this.parachuteDeployedAt = 0
+    // Velocity: forward from plane motion + slight downward
+    this.playerVelocity.set(0, -2, 0)
+    if (this.parachuteMesh) {
+      this.parachuteMesh.visible = false
+    }
+    // Keep the plane flying away visually (don't remove it) — it flies off into the distance
+    // Just stop the contrail emission by leaving the planeMesh where it is and let it continue
+    // moving along its path naturally (we'll keep updating in background briefly)
+    this.playSound('parachute')
+  }
+
+  private clearContrail() {
+    for (const p of this.contrailMeshes) {
+      this.scene.remove(p)
+      p.geometry.dispose()
+      ;(p.material as THREE.Material).dispose()
+    }
+    this.contrailMeshes = []
+  }
+
+  private transitionToGround() {
+    this.gamePhase = 'ground'
+    this.phaseStartTime = performance.now() / 1000
+    this.playerPosition.y = 1.7
+    this.playerVelocity.set(0, 0, 0)
+    this.playerOnGround = true
+    if (this.parachuteMesh) {
+      this.parachuteMesh.visible = false
+    }
+    // Clean up plane visuals now that we're on the ground
+    this.clearContrail()
+    if (this.planeMesh) {
+      this.planeMesh.visible = false
+    }
+    this.callbacks.onPhaseChange('ground', {
+      altitude: 0,
+      canDeploy: false,
+      planeProgress: 1,
+      parachuteOpen: false,
+      message: '',
+    })
   }
 
   public stop() {
@@ -434,20 +646,30 @@ export class GameEngine {
   // === INPUT ===
   private onKeyDown = (e: KeyboardEvent) => {
     if (this.gameOver || this.victory) return
+    // Don't intercept browser shortcuts
+    if (e.ctrlKey && e.code !== 'ControlLeft') return
+    if (e.altKey) return
+    if (e.metaKey) return
     switch (e.code) {
       case 'KeyW': this.input.forward = true; break
       case 'KeyS': this.input.backward = true; break
       case 'KeyA': this.input.left = true; break
       case 'KeyD': this.input.right = true; break
       case 'Space': this.input.jump = true; e.preventDefault(); break
-      case 'ShiftLeft': this.input.sprint = true; break
-      case 'ControlLeft': this.input.crouch = true; break
+      case 'ShiftLeft': case 'ShiftRight': this.input.sprint = true; break
+      case 'ControlLeft': case 'ControlRight': this.input.crouch = true; e.preventDefault(); break
       case 'KeyR': this.input.reload = true; break
       case 'Digit1': this.input.switchWeapon = 0; break
       case 'Digit2': this.input.switchWeapon = 1; break
       case 'Digit3': this.input.switchWeapon = 2; break
       case 'Digit4': this.input.switchWeapon = 3; break
       case 'Digit5': this.input.switchWeapon = 4; break
+      case 'KeyQ':
+        // Quick swap to previous weapon
+        if (this.inventory.length > 1) {
+          this.input.switchWeapon = (this.currentWeaponIndex + 1) % this.inventory.length
+        }
+        break
     }
   }
 
@@ -458,8 +680,8 @@ export class GameEngine {
       case 'KeyA': this.input.left = false; break
       case 'KeyD': this.input.right = false; break
       case 'Space': this.input.jump = false; break
-      case 'ShiftLeft': this.input.sprint = false; break
-      case 'ControlLeft': this.input.crouch = false; break
+      case 'ShiftLeft': case 'ShiftRight': this.input.sprint = false; break
+      case 'ControlLeft': case 'ControlRight': this.input.crouch = false; break
     }
   }
 
@@ -521,6 +743,100 @@ export class GameEngine {
     this.sensitivity = v
   }
 
+  // === DEBUG HELPERS ===
+  public debugTeleportToEnemy() {
+    const alive = this.enemies.filter((e) => e.alive)
+    if (alive.length === 0) return 'no alive enemies'
+    // Find nearest alive enemy
+    let nearest = alive[0]
+    let nearestDist = Infinity
+    for (const e of alive) {
+      const d = e.mesh.position.distanceTo(this.playerPosition)
+      if (d < nearestDist) {
+        nearestDist = d
+        nearest = e
+      }
+    }
+    // Teleport player 5m in front of the enemy, looking at it
+    const enemyPos = nearest.mesh.position.clone()
+    // Place player 5m to the side, at the same height
+    const offset = new THREE.Vector3(5, 0, 0)
+    this.playerPosition.set(enemyPos.x + offset.x, 1.7, enemyPos.z + offset.z)
+    // Make player look at the enemy
+    const toEnemy = enemyPos.clone().sub(this.playerPosition).setY(0).normalize()
+    this.targetYaw = Math.atan2(-toEnemy.x, -toEnemy.z)
+    this.targetPitch = 0
+    this.yaw = this.targetYaw
+    this.pitch = this.targetPitch
+    this.camera.position.copy(this.playerPosition)
+    return {
+      teleportedTo: nearest.name,
+      enemyHealth: nearest.health,
+      distance: nearestDist,
+      totalAlive: alive.length,
+    }
+  }
+
+  public debugGetEnemies() {
+    return this.enemies
+      .filter((e) => e.alive)
+      .slice(0, 10)
+      .map((e) => ({
+        name: e.name,
+        health: e.health,
+        position: { x: e.mesh.position.x, y: e.mesh.position.y, z: e.mesh.position.z },
+        distanceToPlayer: e.mesh.position.distanceTo(this.playerPosition),
+      }))
+  }
+
+  public debugShootRay() {
+    // Cast a ray from camera forward and report what it hits
+    const origin = new THREE.Vector3()
+    this.camera.getWorldPosition(origin)
+    const dir = new THREE.Vector3()
+    this.camera.getWorldDirection(dir)
+    this.raycaster.set(origin, dir)
+    this.raycaster.far = 200
+
+    const enemyTargets: THREE.Object3D[] = []
+    for (const e of this.enemies) {
+      if (e.alive) enemyTargets.push(e.mesh)
+    }
+    const worldHits = this.raycaster.intersectObjects(this.world.group.children, true)
+    const enemyHits = this.raycaster.intersectObjects(enemyTargets, true)
+
+    return {
+      origin: { x: origin.x, y: origin.y, z: origin.z },
+      dir: { x: dir.x, y: dir.y, z: dir.z },
+      worldHitCount: worldHits.length,
+      worldFirst: worldHits.length > 0
+        ? { distance: worldHits[0].distance, point: worldHits[0].point, object: worldHits[0].object.type }
+        : null,
+      enemyHitCount: enemyHits.length,
+      enemyFirst: enemyHits.length > 0
+        ? { distance: enemyHits[0].distance, point: enemyHits[0].point, object: enemyHits[0].object.type }
+        : null,
+      enemyCount: this.enemies.filter((e) => e.alive).length,
+    }
+  }
+
+  public debugForceKillNearest() {
+    const alive = this.enemies.filter((e) => e.alive)
+    if (alive.length === 0) return 'no alive enemies'
+    let nearest = alive[0]
+    let nearestDist = Infinity
+    for (const e of alive) {
+      const d = e.mesh.position.distanceTo(this.playerPosition)
+      if (d < nearestDist) {
+        nearestDist = d
+        nearest = e
+      }
+    }
+    nearest.health = 0
+    this.killEnemy(nearest, performance.now() / 1000)
+    return { killed: nearest.name, distance: nearestDist }
+  }
+
   // === MAIN LOOP ===
   private loop = () => {
     if (!this.running) return
@@ -529,15 +845,28 @@ export class GameEngine {
     const t = performance.now() / 1000
 
     if (!this.gameOver && !this.victory && this.pointerLocked) {
-      this.updatePlayer(dt, t)
-      this.updateWeapons(dt, t)
-      this.updateEnemies(dt, t)
-      this.updateZone(dt, t)
-      this.updateLoot(t)
-      this.updateFloatingDamage(dt, t)
-      this.updateTracers(dt, t)
-      this.updateImpacts(dt, t)
-      this.updateHud(t)
+      if (this.gamePhase === 'plane') {
+        this.updatePlanePhase(dt, t)
+      } else if (this.gamePhase === 'parachute') {
+        this.updateParachutePhase(dt, t)
+      } else {
+        this.updatePlayer(dt, t)
+        this.updateWeapons(dt, t)
+        this.updateEnemies(dt, t)
+        this.updateZone(dt, t)
+        this.updateLoot(t)
+        this.updateFloatingDamage(dt, t)
+        this.updateTracers(dt, t)
+        this.updateImpacts(dt, t)
+        this.updateHud(t)
+      }
+    } else if (!this.gameOver && !this.victory && !this.pointerLocked) {
+      // Still animate plane/parachute visuals even if pointer not locked yet
+      if (this.gamePhase === 'plane') {
+        this.updatePlanePhase(dt, t)
+      } else if (this.gamePhase === 'parachute') {
+        this.updateParachutePhase(dt, t)
+      }
     }
 
     this.yaw += (this.targetYaw - this.yaw) * 0.6
@@ -546,16 +875,24 @@ export class GameEngine {
     this.camera.rotation.y = this.yaw + this.playerRecoilOffset * 0.3
     this.camera.rotation.x = this.pitch + this.playerRecoilOffset
 
-    // ADS lerp
-    const def = WEAPONS[this.inventory[this.currentWeaponIndex]]
-    const targetFov = this.input.ads ? def.fov : 75
-    const targetAds = this.input.ads ? 1 : 0
-    this.adsProgress += (targetAds - this.adsProgress) * Math.min(1, dt * 12)
-    this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * 10)
-    this.camera.updateProjectionMatrix()
+    // ADS lerp (only meaningful on ground)
+    if (this.gamePhase === 'ground') {
+      const def = WEAPONS[this.inventory[this.currentWeaponIndex]]
+      const targetFov = this.input.ads ? def.fov : 75
+      const targetAds = this.input.ads ? 1 : 0
+      this.adsProgress += (targetAds - this.adsProgress) * Math.min(1, dt * 12)
+      this.camera.fov += (targetFov - this.camera.fov) * Math.min(1, dt * 10)
+      this.camera.updateProjectionMatrix()
+    } else {
+      // Wider FOV while flying
+      this.adsProgress += (0 - this.adsProgress) * Math.min(1, dt * 4)
+      this.camera.fov += (80 - this.camera.fov) * Math.min(1, dt * 4)
+      this.camera.updateProjectionMatrix()
+    }
 
-    // Viewmodel position based on ADS
+    // Viewmodel position based on ADS (only show on ground)
     if (this.viewmodelWeapon) {
+      this.viewmodelWeapon.visible = this.gamePhase === 'ground'
       const adsOffset = this.adsProgress
       this.viewmodelWeapon.position.x = 0.25 - adsOffset * 0.25
       this.viewmodelWeapon.position.y = -0.22 + adsOffset * 0.18
@@ -577,7 +914,7 @@ export class GameEngine {
 
     // Recoil recovery
     if (this.playerRecoilOffset > 0) {
-      this.playerRecoilOffset -= dt * 1.5
+      this.playerRecoilOffset -= dt * 2.5
       if (this.playerRecoilOffset < 0) this.playerRecoilOffset = 0
     }
 
@@ -587,6 +924,223 @@ export class GameEngine {
     }
 
     this.renderer.render(this.scene, this.camera)
+  }
+
+  // === PLANE PHASE ===
+  private updatePlanePhase(dt: number, t: number) {
+    const phaseElapsed = t - this.phaseStartTime
+    const planeDuration = 25 // seconds the plane flies across
+    const progress = Math.min(1, phaseElapsed / planeDuration)
+
+    // Plane position along path
+    const planePos = new THREE.Vector3().lerpVectors(this.planePathStart, this.planePathEnd, progress)
+    // Direction of travel
+    const dir = new THREE.Vector3().subVectors(this.planePathEnd, this.planePathStart).normalize()
+
+    if (this.planeMesh) {
+      this.planeMesh.position.copy(planePos)
+      // Orient plane so its nose points along the direction of travel
+      // (fuselage is built along the X axis — rotate Y to face travel dir)
+      this.planeMesh.rotation.y = Math.atan2(dir.x, dir.z) - Math.PI / 2
+      // Slight banking / bobbing for life
+      this.planeMesh.rotation.z = Math.sin(t * 0.5) * 0.04
+      this.planeMesh.rotation.x = Math.sin(t * 0.7) * 0.02
+      this.planeMesh.position.y = planePos.y + Math.sin(t * 0.4) * 0.6
+
+      // Contrail: emit a small puff at the tail every frame
+      // Tail is at the back of the plane along -dir
+      const tailOffset = dir.clone().multiplyScalar(-11).add(new THREE.Vector3(0, 1, 0))
+      const tailPos = planePos.clone().add(tailOffset)
+      // Add a small cloud puff
+      if (this.contrailMeshes.length < 80) {
+        const puff = new THREE.Mesh(
+          new THREE.SphereGeometry(0.6 + Math.random() * 0.4, 6, 4),
+          new THREE.MeshBasicMaterial({
+            color: 0xffffff,
+            transparent: true,
+            opacity: 0.7,
+            fog: false,
+          })
+        )
+        puff.position.copy(tailPos)
+        puff.userData.bornAt = t
+        puff.userData.startOpacity = 0.7
+        this.scene.add(puff)
+        this.contrailMeshes.push(puff)
+      }
+    }
+
+    // Age out old contrail puffs
+    for (let i = this.contrailMeshes.length - 1; i >= 0; i--) {
+      const p = this.contrailMeshes[i]
+      const age = t - p.userData.bornAt
+      if (age > 3) {
+        this.scene.remove(p)
+        p.geometry.dispose()
+        ;(p.material as THREE.Material).dispose()
+        this.contrailMeshes.splice(i, 1)
+      } else {
+        const ratio = age / 3
+        ;(p.material as THREE.MeshBasicMaterial).opacity = 0.7 * (1 - ratio)
+        p.scale.setScalar(1 + ratio * 2)
+        p.position.y += dt * 0.3 // slowly rise
+      }
+    }
+
+    // External chase camera: behind and above the plane, looking forward
+    const camOffset = dir.clone().multiplyScalar(-22).add(new THREE.Vector3(0, 8, 0))
+    const camPos = planePos.clone().add(camOffset)
+    this.playerPosition.copy(camPos)
+    this.camera.position.copy(camPos)
+    // Look toward a point ahead of the plane (so the plane stays in view)
+    const lookTarget = planePos.clone().add(dir.clone().multiplyScalar(10))
+    // Compute yaw/pitch from look direction so the FPS camera frame matches
+    const lookDir = lookTarget.clone().sub(camPos).normalize()
+    this.targetYaw = Math.atan2(-lookDir.x, -lookDir.z)
+    this.targetPitch = -lookDir.y // negative pitch looks down
+    // Snap to target (no smoothing needed — chase cam tracks plane exactly)
+    this.yaw = this.targetYaw
+    this.pitch = this.targetPitch
+
+    // Allow Space to deploy
+    if (this.input.jump) {
+      this.input.jump = false
+      this.deployFromPlane()
+      return
+    }
+
+    // Auto-deploy at end of plane path
+    if (progress >= 1) {
+      this.deployFromPlane()
+      return
+    }
+
+    // Notify UI
+    this.callbacks.onPhaseChange('plane', {
+      altitude: planePos.y,
+      canDeploy: true,
+      planeProgress: progress,
+      parachuteOpen: false,
+      message: progress > 0.15 ? 'PRESS SPACE TO JUMP' : 'ENJOYING THE FLIGHT...',
+    })
+  }
+
+  // === PARACHUTE PHASE ===
+  private updateParachutePhase(dt: number, t: number) {
+    // Free-fall until parachute opens (or auto-open at threshold height)
+    if (!this.parachuteOpen) {
+      // Free fall: accelerate downward
+      this.playerVelocity.y -= 8 * dt
+      this.playerVelocity.y = Math.max(this.playerVelocity.y, -35)
+
+      // WASD provides horizontal steering (slight)
+      const forward = new THREE.Vector3(-Math.sin(this.yaw), 0, -Math.cos(this.yaw))
+      const right = new THREE.Vector3(Math.cos(this.yaw), 0, -Math.sin(this.yaw))
+      const steer = new THREE.Vector3()
+      if (this.input.forward) steer.add(forward)
+      if (this.input.backward) steer.sub(forward)
+      if (this.input.right) steer.add(right)
+      if (this.input.left) steer.sub(right)
+      if (steer.lengthSq() > 0) {
+        steer.normalize().multiplyScalar(3)
+        this.playerVelocity.x += (steer.x - this.playerVelocity.x) * Math.min(1, dt * 2)
+        this.playerVelocity.z += (steer.z - this.playerVelocity.z) * Math.min(1, dt * 2)
+      } else {
+        this.playerVelocity.x *= 0.96
+        this.playerVelocity.z *= 0.96
+      }
+
+      // Space deploys parachute manually
+      if (this.input.jump) {
+        this.input.jump = false
+        this.openParachute(t)
+      }
+      // Auto-open at threshold
+      if (this.playerPosition.y <= this.parachuteAutoOpenHeight && this.playerPosition.y > 5) {
+        this.openParachute(t)
+      }
+    } else {
+      // Parachute open: slow descent
+      // After opening, settle to -5 m/s
+      const targetFall = -5
+      this.playerVelocity.y += (targetFall - this.playerVelocity.y) * Math.min(1, dt * 1.5)
+
+      // Steering: stronger horizontal control
+      const forward = new THREE.Vector3(-Math.sin(this.yaw), 0, -Math.cos(this.yaw))
+      const right = new THREE.Vector3(Math.cos(this.yaw), 0, -Math.sin(this.yaw))
+      const steer = new THREE.Vector3()
+      if (this.input.forward) steer.add(forward)
+      if (this.input.backward) steer.sub(forward)
+      if (this.input.right) steer.add(right)
+      if (this.input.left) steer.sub(right)
+      if (steer.lengthSq() > 0) {
+        steer.normalize().multiplyScalar(7)
+        this.playerVelocity.x += (steer.x - this.playerVelocity.x) * Math.min(1, dt * 1.5)
+        this.playerVelocity.z += (steer.z - this.playerVelocity.z) * Math.min(1, dt * 1.5)
+      } else {
+        this.playerVelocity.x *= 0.95
+        this.playerVelocity.z *= 0.95
+      }
+
+      // Animate parachute canopy sway
+      if (this.parachuteMesh) {
+        this.parachuteMesh.rotation.z = Math.sin(t * 1.5) * 0.08
+        this.parachuteMesh.rotation.x = Math.cos(t * 1.2) * 0.05
+      }
+    }
+
+    // Apply velocity
+    this.playerPosition.x += this.playerVelocity.x * dt
+    this.playerPosition.y += this.playerVelocity.y * dt
+    this.playerPosition.z += this.playerVelocity.z * dt
+
+    // Clamp to world bounds
+    const halfWorld = 108
+    if (this.playerPosition.x < -halfWorld) this.playerPosition.x = -halfWorld
+    if (this.playerPosition.x > halfWorld) this.playerPosition.x = halfWorld
+    if (this.playerPosition.z < -halfWorld) this.playerPosition.z = -halfWorld
+    if (this.playerPosition.z > halfWorld) this.playerPosition.z = halfWorld
+
+    // Land?
+    if (this.playerPosition.y <= 1.7) {
+      this.playerPosition.y = 1.7
+      this.transitionToGround()
+      return
+    }
+
+    // Camera follows player
+    this.camera.position.copy(this.playerPosition)
+
+    // Parachute mesh follows player (above)
+    if (this.parachuteMesh && this.parachuteOpen) {
+      this.parachuteMesh.visible = true
+      this.parachuteMesh.position.copy(this.playerPosition)
+    }
+
+    // Notify UI
+    this.callbacks.onPhaseChange('parachute', {
+      altitude: this.playerPosition.y,
+      canDeploy: !this.parachuteOpen,
+      planeProgress: 1,
+      parachuteOpen: this.parachuteOpen,
+      message: this.parachuteOpen
+        ? 'STEER WITH WASD — LAND SAFELY'
+        : this.playerPosition.y > this.parachuteAutoOpenHeight
+        ? 'PRESS SPACE TO OPEN PARACHUTE'
+        : 'AUTO-OPENING...',
+    })
+  }
+
+  private openParachute(t: number) {
+    if (this.parachuteOpen) return
+    this.parachuteOpen = true
+    this.parachuteDeployedAt = t
+    if (this.parachuteMesh) {
+      this.parachuteMesh.visible = true
+      this.parachuteMesh.position.copy(this.playerPosition)
+    }
+    // Cut downward velocity
+    this.playerVelocity.y = Math.max(this.playerVelocity.y, -3)
   }
 
   // === PLAYER ===
@@ -726,13 +1280,16 @@ export class GameEngine {
 
   // === WEAPONS ===
   private updateWeapons(dt: number, t: number) {
-    // Weapon switch
+    // Weapon switch — use slot map: 0=pistol, 1=smg, 2=ar, 3=shotgun, 4=sniper
     if (this.input.switchWeapon >= 0) {
-      const idx = this.input.switchWeapon
-      if (idx < this.inventory.length && idx !== this.currentWeaponIndex) {
-        this.currentWeaponIndex = idx
+      const slotIdx = this.input.switchWeapon
+      const slotOrder: WeaponId[] = ['pistol', 'smg', 'ar', 'shotgun', 'sniper']
+      const targetId = slotOrder[slotIdx]
+      const invIdx = this.inventory.indexOf(targetId)
+      if (invIdx >= 0 && invIdx !== this.currentWeaponIndex) {
+        this.currentWeaponIndex = invIdx
         this.buildViewmodel()
-        this.callbacks.onWeaponSwitch(this.inventory[idx])
+        this.callbacks.onWeaponSwitch(this.inventory[invIdx])
         this.playSound('switch')
       }
       this.input.switchWeapon = -1
@@ -791,9 +1348,9 @@ export class GameEngine {
     this.muzzleFlash.position.set(0.2, -0.15, -1.1 - (wid === 'sniper' ? 0.5 : 0))
 
     // Recoil
-    const recoil = def.recoil * (this.input.ads ? 0.5 : 1)
+    const recoil = def.recoil * (this.input.ads ? 0.4 : 1)
     this.playerRecoilOffset += recoil
-    this.targetPitch += recoil * 0.7
+    this.targetPitch += recoil * 0.5
 
     this.playSound('shoot', wid)
 
@@ -845,15 +1402,12 @@ export class GameEngine {
 
     if (enemyHit && enemyHit.distance < worldDist) {
       endPoint = enemyHit.point.clone()
-      // Find which enemy
+      // Find which enemy by walking up the parent chain until we match an enemy's mesh group
       let obj: THREE.Object3D | null = enemyHit.object
-      while (obj && !this.enemies.includes(obj as unknown as EnemyStateType)) {
-        // Look up parent enemy mesh group
-        const parent = obj.parent
-        if (!parent) break
-        obj = parent
+      while (obj && !this.enemies.some((e) => e.mesh === obj)) {
+        obj = obj.parent
       }
-      const enemy = this.enemies.find((e) => e.mesh === obj)
+      const enemy = obj ? this.enemies.find((e) => e.mesh === obj) : null
       if (enemy && enemy.alive) {
         const isHead = enemyHit.object === enemy.headMesh || enemyHit.object.userData.part === 'head'
         const dmg = isHead ? def.damage * 2.2 : def.damage
@@ -1296,132 +1850,191 @@ export class GameEngine {
       enemies: enemiesHud,
       zoneCenter: { x: this.zoneCenter.x, z: this.zoneCenter.z },
       zoneRadius: this.zoneRadius,
+      inventory: [...this.inventory],
     })
   }
 
   // === AUDIO ===
+  private noiseBuffer: AudioBuffer | null = null
+  private masterGain: GainNode | null = null
+  private lastSoundTime: Record<string, number> = {}
+
   private getAudioCtx(): AudioContext {
     if (!this.audioCtx) {
       this.audioCtx = new (window.AudioContext || (window as any).webkitAudioContext)()
+      // Pre-build a shared white-noise buffer (1 second)
+      const bufSize = this.audioCtx.sampleRate
+      this.noiseBuffer = this.audioCtx.createBuffer(1, bufSize, this.audioCtx.sampleRate)
+      const data = this.noiseBuffer.getChannelData(0)
+      for (let i = 0; i < bufSize; i++) data[i] = Math.random() * 2 - 1
+      // Master gain (limiter)
+      this.masterGain = this.audioCtx.createGain()
+      this.masterGain.gain.value = 0.7
+      this.masterGain.connect(this.audioCtx.destination)
     }
     return this.audioCtx
   }
 
   private playSound(type: string, weaponId?: WeaponId) {
     try {
+      // Throttle: don't play same sound type more than once per 30ms
+      const now = performance.now() / 1000
+      const key = type + (weaponId ?? '')
+      if (this.lastSoundTime[key] && now - this.lastSoundTime[key] < 0.03) return
+      this.lastSoundTime[key] = now
+
       const ctx = this.getAudioCtx()
-      const now = ctx.currentTime
+      if (!this.masterGain) return
+      const tNow = ctx.currentTime
 
       if (type === 'shoot') {
+        const w = weaponId ? WEAPONS[weaponId] : null
+        let freq = 220
+        let dur = 0.1
+        if (w) {
+          if (w.id === 'sniper') { freq = 120; dur = 0.2 }
+          else if (w.id === 'shotgun') { freq = 80; dur = 0.18 }
+          else if (w.id === 'pistol') { freq = 280; dur = 0.08 }
+          else { freq = 180; dur = 0.1 }
+        }
+
+        // Single oscillator + noise burst, simpler graph
         const osc = ctx.createOscillator()
         const gain = ctx.createGain()
         const filter = ctx.createBiquadFilter()
         filter.type = 'lowpass'
-
-        const w = weaponId ? WEAPONS[weaponId] : null
-        let freq = 220
-        let dur = 0.12
-        if (w) {
-          if (w.id === 'sniper') { freq = 120; dur = 0.3 }
-          else if (w.id === 'shotgun') { freq = 80; dur = 0.2 }
-          else if (w.id === 'pistol') { freq = 280; dur = 0.1 }
-          else { freq = 180; dur = 0.13 }
-        }
-
         osc.type = 'sawtooth'
-        osc.frequency.setValueAtTime(freq * 2, now)
-        osc.frequency.exponentialRampToValueAtTime(freq * 0.5, now + dur)
-        filter.frequency.setValueAtTime(2000, now)
-        filter.frequency.exponentialRampToValueAtTime(400, now + dur)
-        gain.gain.setValueAtTime(0.25, now)
-        gain.gain.exponentialRampToValueAtTime(0.001, now + dur)
-
+        osc.frequency.setValueAtTime(freq * 2, tNow)
+        osc.frequency.exponentialRampToValueAtTime(Math.max(20, freq * 0.5), tNow + dur)
+        filter.frequency.setValueAtTime(1800, tNow)
+        gain.gain.setValueAtTime(0.18, tNow)
+        gain.gain.exponentialRampToValueAtTime(0.001, tNow + dur)
         osc.connect(filter)
         filter.connect(gain)
-        gain.connect(ctx.destination)
-        osc.start(now)
-        osc.stop(now + dur)
+        gain.connect(this.masterGain)
+        osc.start(tNow)
+        osc.stop(tNow + dur)
 
-        // Add noise burst
-        const bufferSize = ctx.sampleRate * dur
-        const noiseBuffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate)
-        const data = noiseBuffer.getChannelData(0)
-        for (let i = 0; i < bufferSize; i++) {
-          data[i] = (Math.random() * 2 - 1) * (1 - i / bufferSize)
+        // Use pre-built noise buffer (offset random for variety)
+        if (this.noiseBuffer) {
+          const noise = ctx.createBufferSource()
+          noise.buffer = this.noiseBuffer
+          noise.loop = false
+          noise.playbackRate.value = 0.8 + Math.random() * 0.4
+          const nGain = ctx.createGain()
+          nGain.gain.setValueAtTime(0.1, tNow)
+          nGain.gain.exponentialRampToValueAtTime(0.001, tNow + dur)
+          const nFilter = ctx.createBiquadFilter()
+          nFilter.type = 'bandpass'
+          nFilter.frequency.value = 1400
+          nFilter.Q.value = 0.7
+          noise.connect(nFilter)
+          nFilter.connect(nGain)
+          nGain.connect(this.masterGain)
+          noise.start(tNow, Math.random() * 0.5)
+          noise.stop(tNow + dur)
         }
-        const noise = ctx.createBufferSource()
-        noise.buffer = noiseBuffer
-        const noiseGain = ctx.createGain()
-        noiseGain.gain.setValueAtTime(0.15, now)
-        noiseGain.gain.exponentialRampToValueAtTime(0.001, now + dur)
-        const noiseFilter = ctx.createBiquadFilter()
-        noiseFilter.type = 'bandpass'
-        noiseFilter.frequency.value = 1500
-        noise.connect(noiseFilter)
-        noiseFilter.connect(noiseGain)
-        noiseGain.connect(ctx.destination)
-        noise.start(now)
-        noise.stop(now + dur)
       } else if (type === 'enemyShoot') {
+        // Throttle enemy shots more aggressively
+        if (this.lastSoundTime['enemyShoot'] && now - this.lastSoundTime['enemyShoot'] < 0.08) return
         const osc = ctx.createOscillator()
         const gain = ctx.createGain()
         osc.type = 'sawtooth'
-        osc.frequency.setValueAtTime(150, now)
-        osc.frequency.exponentialRampToValueAtTime(60, now + 0.08)
-        gain.gain.setValueAtTime(0.08, now)
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.1)
+        osc.frequency.setValueAtTime(150, tNow)
+        osc.frequency.exponentialRampToValueAtTime(60, tNow + 0.08)
+        gain.gain.setValueAtTime(0.05, tNow)
+        gain.gain.exponentialRampToValueAtTime(0.001, tNow + 0.1)
         osc.connect(gain)
-        gain.connect(ctx.destination)
-        osc.start(now)
-        osc.stop(now + 0.1)
+        gain.connect(this.masterGain)
+        osc.start(tNow)
+        osc.stop(tNow + 0.1)
       } else if (type === 'reload') {
-        // Click sound
         for (let i = 0; i < 3; i++) {
           const osc = ctx.createOscillator()
           const gain = ctx.createGain()
           osc.type = 'square'
           osc.frequency.value = 80 + i * 40
-          gain.gain.setValueAtTime(0.06, now + i * 0.15)
-          gain.gain.exponentialRampToValueAtTime(0.001, now + i * 0.15 + 0.05)
+          gain.gain.setValueAtTime(0.05, tNow + i * 0.15)
+          gain.gain.exponentialRampToValueAtTime(0.001, tNow + i * 0.15 + 0.05)
           osc.connect(gain)
-          gain.connect(ctx.destination)
-          osc.start(now + i * 0.15)
-          osc.stop(now + i * 0.15 + 0.05)
+          gain.connect(this.masterGain)
+          osc.start(tNow + i * 0.15)
+          osc.stop(tNow + i * 0.15 + 0.05)
         }
       } else if (type === 'pickup') {
         const osc = ctx.createOscillator()
         const gain = ctx.createGain()
         osc.type = 'sine'
-        osc.frequency.setValueAtTime(600, now)
-        osc.frequency.exponentialRampToValueAtTime(1200, now + 0.15)
-        gain.gain.setValueAtTime(0.12, now)
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.2)
+        osc.frequency.setValueAtTime(600, tNow)
+        osc.frequency.exponentialRampToValueAtTime(1200, tNow + 0.15)
+        gain.gain.setValueAtTime(0.1, tNow)
+        gain.gain.exponentialRampToValueAtTime(0.001, tNow + 0.2)
         osc.connect(gain)
-        gain.connect(ctx.destination)
-        osc.start(now)
-        osc.stop(now + 0.2)
+        gain.connect(this.masterGain)
+        osc.start(tNow)
+        osc.stop(tNow + 0.2)
       } else if (type === 'switch') {
         const osc = ctx.createOscillator()
         const gain = ctx.createGain()
         osc.type = 'square'
         osc.frequency.value = 200
-        gain.gain.setValueAtTime(0.05, now)
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.05)
+        gain.gain.setValueAtTime(0.04, tNow)
+        gain.gain.exponentialRampToValueAtTime(0.001, tNow + 0.05)
         osc.connect(gain)
-        gain.connect(ctx.destination)
-        osc.start(now)
-        osc.stop(now + 0.05)
+        gain.connect(this.masterGain)
+        osc.start(tNow)
+        osc.stop(tNow + 0.05)
       } else if (type === 'empty') {
         const osc = ctx.createOscillator()
         const gain = ctx.createGain()
         osc.type = 'square'
         osc.frequency.value = 100
-        gain.gain.setValueAtTime(0.04, now)
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.04)
+        gain.gain.setValueAtTime(0.03, tNow)
+        gain.gain.exponentialRampToValueAtTime(0.001, tNow + 0.04)
         osc.connect(gain)
-        gain.connect(ctx.destination)
-        osc.start(now)
-        osc.stop(now + 0.04)
+        gain.connect(this.masterGain)
+        osc.start(tNow)
+        osc.stop(tNow + 0.04)
+      } else if (type === 'parachute') {
+        // Wind whoosh
+        if (this.noiseBuffer) {
+          const noise = ctx.createBufferSource()
+          noise.buffer = this.noiseBuffer
+          noise.loop = true
+          const nGain = ctx.createGain()
+          nGain.gain.setValueAtTime(0.0, tNow)
+          nGain.gain.linearRampToValueAtTime(0.15, tNow + 0.5)
+          nGain.gain.linearRampToValueAtTime(0.08, tNow + 3)
+          nGain.gain.linearRampToValueAtTime(0, tNow + 5)
+          const nFilter = ctx.createBiquadFilter()
+          nFilter.type = 'lowpass'
+          nFilter.frequency.value = 800
+          noise.connect(nFilter)
+          nFilter.connect(nGain)
+          nGain.connect(this.masterGain)
+          noise.start(tNow)
+          noise.stop(tNow + 5.2)
+        }
+      } else if (type === 'plane') {
+        // Plane engine drone
+        const osc = ctx.createOscillator()
+        const osc2 = ctx.createOscillator()
+        const gain = ctx.createGain()
+        osc.type = 'sawtooth'
+        osc.frequency.value = 70
+        osc2.type = 'sawtooth'
+        osc2.frequency.value = 95
+        gain.gain.setValueAtTime(0.0, tNow)
+        gain.gain.linearRampToValueAtTime(0.12, tNow + 1)
+        gain.gain.linearRampToValueAtTime(0.12, tNow + 3)
+        gain.gain.linearRampToValueAtTime(0, tNow + 5)
+        osc.connect(gain)
+        osc2.connect(gain)
+        gain.connect(this.masterGain)
+        osc.start(tNow)
+        osc.stop(tNow + 5.1)
+        osc2.start(tNow)
+        osc2.stop(tNow + 5.1)
       }
     } catch (e) {
       // ignore audio errors

@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useRef, useState, useCallback } from 'react'
-import { GameEngine, HudState } from '@/lib/game/engine'
+import { GameEngine, HudState, PhaseInfo } from '@/lib/game/engine'
 import { WeaponId, KillFeedEntry, GameStats } from '@/lib/game/types'
 import * as THREE from 'three'
 import HUD from './HUD'
@@ -27,6 +27,8 @@ export default function Game() {
   const [finalStats, setFinalStats] = useState<GameStats | null>(null)
   const [pointerLocked, setPointerLocked] = useState(false)
   const [paused, setPaused] = useState(false)
+  const [phaseInfo, setPhaseInfo] = useState<PhaseInfo | null>(null)
+  const [gamePhase, setGamePhase] = useState<'plane' | 'parachute' | 'ground'>('plane')
 
   const pickupIdRef = useRef(0)
   const damageIdRef = useRef(0)
@@ -54,6 +56,8 @@ export default function Game() {
     setPickups([])
     setFinalStats(null)
     setPaused(false)
+    setPhaseInfo(null)
+    setGamePhase('plane')
 
     const engine = new GameEngine(canvasRef.current, {
       onHudUpdate: (h) => {
@@ -106,10 +110,16 @@ export default function Game() {
         setReloading(r)
         setReloadProgress(p)
       },
+      onPhaseChange: (phase, info) => {
+        setGamePhase(phase)
+        setPhaseInfo(info)
+      },
     })
     engine.setSensitivity(sensitivity)
     engine.start()
     engineRef.current = engine
+    // Expose engine globally for debugging
+    ;(window as unknown as { __gameEngine?: GameEngine }).__gameEngine = engine
     setScreen('playing')
 
     // Request pointer lock on next click
@@ -153,7 +163,7 @@ export default function Game() {
     <div className="fixed inset-0 bg-black overflow-hidden">
       <canvas ref={canvasRef} className="block w-full h-full" />
 
-      {screen === 'playing' && hud && (
+      {screen === 'playing' && hud && gamePhase === 'ground' && (
         <HUD
           hud={hud}
           killFeed={killFeed}
@@ -170,6 +180,70 @@ export default function Game() {
           onSensitivityChange={handleSensitivityChange}
           onRestart={() => startGame()}
         />
+      )}
+
+      {/* PHASE OVERLAY (plane / parachute) */}
+      {screen === 'playing' && phaseInfo && gamePhase !== 'ground' && (
+        <div className="pointer-events-none absolute inset-0 z-10 select-none">
+          {/* Top center: phase title */}
+          <div className="absolute top-6 left-1/2 -translate-x-1/2 flex flex-col items-center gap-2">
+            <div className="px-5 py-2 rounded-md backdrop-blur-sm font-mono text-base font-bold tracking-widest"
+              style={{
+                background: gamePhase === 'plane' ? 'rgba(40,30,80,0.7)' : 'rgba(20,40,60,0.7)',
+                color: gamePhase === 'plane' ? '#aaccff' : '#88ddff',
+                border: `1px solid ${gamePhase === 'plane' ? 'rgba(120,140,220,0.5)' : 'rgba(100,180,220,0.5)'}`,
+              }}
+            >
+              {gamePhase === 'plane' ? '✈ IN-FLIGHT' : '🪂 PARACHUTING'}
+            </div>
+            {phaseInfo.message && (
+              <div className="px-3 py-1 rounded bg-black/60 border border-white/10 text-yellow-300 text-sm font-mono font-bold animate-pulse">
+                {phaseInfo.message}
+              </div>
+            )}
+          </div>
+
+          {/* Altitude gauge (right side) */}
+          <div className="absolute right-6 top-1/2 -translate-y-1/2 flex flex-col items-center gap-2">
+            <div className="text-[10px] font-mono text-cyan-300 tracking-wider">ALT</div>
+            <div className="relative w-3 h-48 rounded-full bg-black/60 border border-white/20 overflow-hidden">
+              <div
+                className="absolute bottom-0 left-0 right-0 transition-all duration-200"
+                style={{
+                  height: `${Math.min(100, (phaseInfo.altitude / 80) * 100)}%`,
+                  background: 'linear-gradient(to top, #22dd44, #ffaa22, #ff3333)',
+                }}
+              />
+            </div>
+            <div className="text-lg font-mono font-bold text-white">{Math.round(phaseInfo.altitude)}m</div>
+          </div>
+
+          {/* Plane progress bar (bottom, during plane phase) */}
+          {gamePhase === 'plane' && (
+            <div className="absolute bottom-8 left-1/2 -translate-x-1/2 w-80">
+              <div className="text-[10px] font-mono text-stone-400 text-center mb-1">FLIGHT PATH</div>
+              <div className="h-2 rounded-full bg-black/60 border border-white/10 overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-cyan-500 to-blue-500 transition-all"
+                  style={{ width: `${phaseInfo.planeProgress * 100}%` }}
+                />
+              </div>
+            </div>
+          )}
+
+          {/* Controls hint (bottom-left) */}
+          <div className="absolute bottom-8 left-8 px-3 py-2 rounded bg-black/60 border border-white/10 text-xs font-mono text-stone-300">
+            {gamePhase === 'plane' ? (
+              <div><span className="text-yellow-400">SPACE</span> — Jump from plane</div>
+            ) : (
+              <div className="flex flex-col gap-1">
+                <div><span className="text-yellow-400">SPACE</span> — {phaseInfo.parachuteOpen ? '(parachute open)' : 'Open parachute'}</div>
+                <div><span className="text-yellow-400">WASD</span> — {phaseInfo.parachuteOpen ? 'Steer descent' : 'Steer free-fall'}</div>
+                <div><span className="text-yellow-400">MOUSE</span> — Look around</div>
+              </div>
+            )}
+          </div>
+        </div>
       )}
 
       {/* MENU SCREEN */}
@@ -219,8 +293,9 @@ export default function Game() {
             <div className="bg-black/50 backdrop-blur-sm border border-red-500/30 rounded-lg p-4 mb-8 text-left">
               <h2 className="text-red-400 font-bold text-sm mb-2 font-mono">▶ OBJECTIVE</h2>
               <p className="text-stone-300 text-sm font-mono leading-relaxed">
-                Drop into Erangel with 25 enemies. Loot weapons, armor, and medkits.
-                Survive the shrinking blue zone. Last player standing wins
+                Fly in on the cargo plane, then <span className="text-cyan-400 font-bold">press SPACE</span> to
+                parachute onto Erangel. Loot weapons, armor, and medkits. Survive the shrinking
+                blue zone against 25 enemies. Last player standing wins
                 <span className="text-yellow-400 font-bold"> "WINNER WINNER CHICKEN DINNER!"</span>
               </p>
             </div>

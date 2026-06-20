@@ -312,7 +312,7 @@ export default function HUD({
         {/* Weapon slots */}
         <div className="flex gap-1.5 mt-1">
           {(['pistol', 'smg', 'ar', 'shotgun', 'sniper'] as WeaponId[]).map((wid, idx) => {
-            const has = idx < 1 || true // we'll detect from inventory passed separately
+            const has = hud.inventory.includes(wid)
             const isActive = hud.currentWeapon === wid
             return (
               <div
@@ -320,7 +320,9 @@ export default function HUD({
                 className={`px-2 py-1 rounded text-[10px] font-mono ${
                   isActive
                     ? 'bg-yellow-500/80 text-black font-bold'
-                    : 'bg-black/60 text-stone-400 border border-white/10'
+                    : has
+                    ? 'bg-black/60 text-stone-200 border border-white/15'
+                    : 'bg-black/40 text-stone-600 border border-white/5 line-through'
                 }`}
               >
                 <span className="opacity-60">{idx + 1}</span> {WEAPONS[wid].name.split(' ')[0]}
