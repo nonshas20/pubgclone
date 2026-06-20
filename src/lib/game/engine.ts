@@ -1152,12 +1152,14 @@ export class GameEngine {
       this.viewmodelWeapon.visible = this.gamePhase === 'ground' && !sniperScoped
       const adsOffset = this.adsProgress
 
-      // Base position (ADS lerps weapon toward camera center)
-      let baseX = 0.25 - adsOffset * 0.25
-      let baseY = -0.22 + adsOffset * 0.18
-      let baseZ = -0.45 + adsOffset * 0.15
+      // Base position: when ADS, weapon moves to camera center (iron sights aligned
+      // with crosshair) and stays at a fixed distance (don't pull it into the camera
+      // or it gets clipped by the near plane).
+      let baseX = 0.25 - adsOffset * 0.25 // hip → center
+      let baseY = -0.22 + adsOffset * 0.10 // slight lift so sights align with crosshair
+      let baseZ = -0.45 - adsOffset * 0.05 // tiny push back (further from camera), never closer
       let rotX = 0
-      let rotY = -0.05
+      let rotY = -0.05 + adsOffset * 0.05 // straighten Y rotation when ADS
       let rotZ = 0
 
       // Slight bob while moving
